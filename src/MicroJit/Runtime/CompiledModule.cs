@@ -68,7 +68,10 @@ public static class JitCompiler
     public static bool IsNativeJitSupported =>
 #if NET8_0_OR_GREATER
         ((X86Base.X64.IsSupported || ArmBase.Arm64.IsSupported) &&
-         (OperatingSystem.IsWindows() || OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() || OperatingSystem.IsFreeBSD())) ||
+         (OperatingSystem.IsWindows() ||
+          OperatingSystem.IsLinux() ||
+          OperatingSystem.IsFreeBSD() ||
+          (OperatingSystem.IsMacOS() && MacExecutableMemoryCapabilities.IsSupported))) ||
         (OperatingSystem.IsBrowser() && WasmBrowserRuntime.IsReady);
 #else
         false;

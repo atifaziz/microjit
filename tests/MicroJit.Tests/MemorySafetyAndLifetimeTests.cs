@@ -1,4 +1,6 @@
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics.Arm;
 using MicroJit.Ir;
 using MicroJit.Runtime;
 using Xunit;
@@ -202,5 +204,120 @@ public sealed class MemorySafetyAndLifetimeTests
             using var cm = JitCompiler.Compile(mb.Build(), null, JitBackendKind.NativeJit);
             Assert.Equal(10L * (i + 1) + i, cm.GetFunction("f").InvokeI64(10));
         });
+    }
+
+    [Fact]
+    public void MacOS_CoreClrArm64_NeverSelectsUnsafeMapJitStrategy()
+    {
+        if (!OperatingSystem.IsMacOS()) return;
+
+        Assert.Equal(MacExecutableMemoryCapabilities.IsSupported, JitCompiler.IsNativeJitSupported);
+
+        if (ArmBase.Arm64.IsSupported && RuntimeFeature.IsDynamicCodeCompiled)
+        {
+            // Calling pthread_jit_write_protect_np(0) from CoreCLR-JIT'd managed code causes SIGBUS on Apple Silicon.
+            Assert.NotEqual(MacExecMemoryStrategy.MapJit, MacExecutableMemoryCapabilities.Strategy);
+        }
+    }
+
+    [Fact]
+    public async Task SlabArena_ConcurrentExecutionWhileWritingMultiPageSlabAndStandaloneBlock()
+    {
+        if (!JitCompiler.IsNativeJitSupported) return;
+
+        var ct = TestContext.Current.CancellationToken;
+        using var arena = new CodeArena(slabSizeBytes: 64 * 1024);
+
+        // Compile an initial module into page 0 of the slab and execute it continuously on a background thread
+        // while writing additional modules across subsequent OS pages (including 16 KB pages on Apple Silicon)
+        // of the exact same dual-mapped slab.
+        var baseMb = new IrModuleBuilder();
+        var baseFn = baseMb.DefineFunction("base_fn", IrType.I64, IrType.I64);
+        baseFn.Return(baseFn.Add(baseFn.Mul(baseFn.ArgI64(0), baseFn.ConstI64(3)), baseFn.ConstI64(7)));
+
+        var modules = new List<CompiledModule>();
+        try
+        {
+            var baseMod = JitCompiler.Compile(baseMb.Build(), new CompilationOptions
+            {
+                Backend = JitBackendKind.NativeJit,
+                CodeArena = arena,
+            });
+            modules.Add(baseMod);
+
+            using var stop = new CancellationTokenSource();
+            using var started = new ManualResetEventSlim(false);
+            var readerTask = Task.Run(() =>
+            {
+                using var session = baseMod.CreateSession("base_fn");
+                started.Set();
+                long iter = 0;
+                while (!stop.IsCancellationRequested)
+                {
+                    long x = iter & 0xFF;
+                    long actual = session.InvokeI64(x);
+                    if (actual != x * 3 + 7)
+                        throw new InvalidOperationException($"Unexpected concurrent execution result {actual} for x={x}.");
+                    iter++;
+                }
+                return iter;
+            }, ct);
+
+            Assert.True(started.Wait(TimeSpan.FromSeconds(5), ct));
+
+            // Emit enough functions into the same 64 KB slab to span all 4 x 16 KB pages (and rotate at least once).
+            for (int i = 0; i < 40; i++)
+            {
+                var mb = new IrModuleBuilder();
+                var fn = mb.DefineFunction("f", IrType.I32, IrType.I32);
+                var acc = fn.ArgI32(0);
+                var one = fn.ConstI32(1);
+                for (int k = 0; k < 400; k++)
+                    acc = fn.Add(acc, one);
+                fn.Return(fn.Add(acc, fn.ConstI32(i)));
+
+                var mod = JitCompiler.Compile(mb.Build(), new CompilationOptions
+                {
+                    Backend = JitBackendKind.NativeJit,
+                    CodeArena = arena,
+                });
+                modules.Add(mod);
+                Assert.Equal(10 + 400 + i, mod.GetFunction("f").InvokeI32(10));
+            }
+
+            // Also allocate a standalone block (> 32 KB) in the same arena to exercise AllocateStandalone / AllocateMacOS.
+            var largeMb = new IrModuleBuilder();
+            var largeFn = largeMb.DefineFunction("large", IrType.I32, IrType.I32);
+            var largeAcc = largeFn.ArgI32(0);
+            var largeOne = largeFn.ConstI32(1);
+            for (int k = 0; k < 12000; k++)
+                largeAcc = largeFn.Add(largeAcc, largeOne);
+            largeFn.Return(largeAcc);
+
+            var largeMod = JitCompiler.Compile(largeMb.Build(), new CompilationOptions
+            {
+                Backend = JitBackendKind.NativeJit,
+                CodeArena = arena,
+            });
+            modules.Add(largeMod);
+            Assert.True(largeMod.MachineCodeBytes > 32 * 1024);
+            Assert.Equal(12005, largeMod.GetFunction("large").InvokeI32(5));
+
+            stop.Cancel();
+            long readerIters = await readerTask;
+            Assert.True(readerIters > 0);
+        }
+        finally
+        {
+            foreach (var mod in modules)
+                mod.Dispose();
+        }
+
+        arena.Dispose();
+        var finalStats = arena.GetStats();
+        Assert.Equal(0, finalStats.ActiveSlabCount);
+        Assert.Equal(0, finalStats.MappedBytes);
+        Assert.Equal(0, finalStats.LiveBlockCount);
+        Assert.Equal(0, finalStats.LiveCodeBytes);
     }
 }

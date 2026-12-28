@@ -11,7 +11,7 @@ MicroJit never allocates `RWX` memory pages. Instead, `ExecutableCodeArena` allo
 
 - **Linux**: `memfd_create` + two separate `mmap` views of the same backing descriptor — one `PROT_READ | PROT_WRITE` (for emission) and one `PROT_READ | PROT_EXEC` (for execution).
 - **Windows**: `CreateFileMapping` + dual `MapViewOfFile` views (`FILE_MAP_WRITE` and `FILE_MAP_EXECUTE | FILE_MAP_READ`).
-- **macOS (Apple Silicon / ARM64)**: `MAP_JIT` with `pthread_jit_write_protect_np` + `sys_icache_invalidate`.
+- **macOS (Apple Silicon / ARM64 & x64)**: Mach `mach_vm_remap` dual-mapping (an anonymous `PROT_READ | PROT_WRITE` view aliased to a separate `PROT_READ | PROT_EXEC` view) + `sys_icache_invalidate` — avoiding `pthread_jit_write_protect_np` toggles from CoreCLR `MAP_JIT` managed code. Under strict Hardened Runtime code-signing enforcement (`CS_ENFORCEMENT`), NativeAOT safely falls back to `MAP_JIT` with `pthread_jit_write_protect_np` (since AOT code lives in static `__TEXT`), while CoreCLR hosts that disallow unsigned executable memory report `JitCompiler.IsNativeJitSupported == false` and fall back cleanly to the IR interpreter under `JitBackendKind.Auto`.
 
 Multiple small compiled functions share a 64 KB slab via lock-free bump allocation, avoiding OS page-table bloat and keeping cold compile latency in the tens of microseconds.
 

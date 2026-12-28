@@ -147,8 +147,10 @@ public sealed class CodeArena : IDisposable
 #if NET8_0_OR_GREATER
 /// <summary>
 /// Thread-safe, W^X-enforced slab arena for allocating executable machine code with near-zero syscall overhead.
-/// Uses dual-mapped shared memory (RW view + RX view) on Linux/Windows and per-thread MAP_JIT on macOS ARM64,
-/// so concurrent threads can safely execute from a slab while new code is bump-allocated into its unused tail.
+/// Uses dual-mapped shared memory (RW view + RX view) via Linux <c>memfd_create</c>, Windows <c>CreateFileMapping</c>,
+/// and macOS Mach <c>mach_vm_remap</c> (with a NativeAOT-only <c>MAP_JIT</c> fallback when macOS code-signing
+/// enforcement disallows unsigned executable memory), so concurrent threads can safely execute from a slab while
+/// new code is bump-allocated into its unused tail.
 /// Falls back transparently to single-block mmap+mprotect if dual-mapping is restricted by the OS sandbox.
 /// </summary>
 internal sealed unsafe class ExecutableCodeArena
@@ -278,6 +280,249 @@ internal sealed unsafe class ExecutableCodeArena
 }
 
 /// <summary>
+/// Executable memory allocation strategy detected once per process on macOS.
+/// </summary>
+internal enum MacExecMemoryStrategy
+{
+    /// <summary>No safe executable memory strategy is permitted by the host's code-signing/entitlement policy.</summary>
+    Unsupported = 0,
+
+    /// <summary>True W^X dual-mapped slabs via Mach <c>mach_vm_remap</c> + <c>mprotect(RX)</c>, and standalone <c>mmap(RW)</c> + <c>mprotect(RX)</c>.</summary>
+    DualMapRemap = 1,
+
+    /// <summary>Standalone <c>mmap(RW)</c> + <c>mprotect(RX)</c> when <c>mach_vm_remap</c> is unavailable.</summary>
+    StandaloneMprotect = 2,
+
+    /// <summary>
+    /// <c>MAP_JIT</c> fallback (used on macOS ARM64 strictly under NativeAOT where <c>!RuntimeFeature.IsDynamicCodeCompiled</c>
+    /// so managed code lives in static Mach-O <c>__TEXT</c> rather than <c>MAP_JIT</c>, or on macOS x64 where APRR is absent).
+    /// </summary>
+    MapJit = 3,
+}
+
+/// <summary>
+/// One-time per-process macOS executable memory capability detector.
+/// </summary>
+internal static unsafe class MacExecutableMemoryCapabilities
+{
+    private static readonly MacExecMemoryStrategy s_strategy = DetectStrategy();
+
+    public static MacExecMemoryStrategy Strategy => s_strategy;
+
+    public static bool IsSupported => s_strategy != MacExecMemoryStrategy.Unsupported;
+
+    private static MacExecMemoryStrategy DetectStrategy()
+    {
+        if (!OperatingSystem.IsMacOS())
+            return MacExecMemoryStrategy.Unsupported;
+
+        // Under macOS CS_ENFORCEMENT (e.g., Hardened Runtime without allow-unsigned-executable-memory,
+        // including `dotnet exec`), mprotect(PROT_READ | PROT_EXEC) on anonymous non-MAP_JIT pages
+        // returns 0 and XNU then kills the process with SIGKILL (CS_KILL) on first write/exec.
+        // Check the process's dynamic code-signing status via public Security.framework APIs first.
+        if (!IsCodeSigningEnforced())
+        {
+            if (ProbeDualMapRemap())
+                return MacExecMemoryStrategy.DualMapRemap;
+
+            if (ProbeStandaloneMprotect())
+                return MacExecMemoryStrategy.StandaloneMprotect;
+        }
+
+        // Fallback to MAP_JIT only when safe:
+        // - On Apple Silicon ARM64 under CoreCLR (RuntimeFeature.IsDynamicCodeCompiled == true),
+        //   RyuJIT places managed methods (including WriteCode / AllocateMacOS) in MAP_JIT pages;
+        //   calling pthread_jit_write_protect_np(0) disables execution of the calling method itself
+        //   and faults immediately with SIGBUS.
+        // - Under NativeAOT (!RuntimeFeature.IsDynamicCodeCompiled), managed code resides in static
+        //   Mach-O __TEXT, so MAP_JIT + pthread_jit_write_protect_np is safe.
+        // - On macOS x64, MAP_JIT does not toggle pthread_jit_write_protect_np.
+        if ((!ArmBase.Arm64.IsSupported || !RuntimeFeature.IsDynamicCodeCompiled) && ProbeMapJit())
+            return MacExecMemoryStrategy.MapJit;
+
+        return MacExecMemoryStrategy.Unsupported;
+    }
+
+    private static bool IsCodeSigningEnforced()
+    {
+        const string SecurityFramework = "/System/Library/Frameworks/Security.framework/Security";
+        const uint kSecCSDefaultFlags = 0;
+        const uint kSecCSDynamicInformation = 1u << 3;
+        const int errSecSuccess = 0;
+        const int errSecCSUnsigned = -67062;
+        const nint kCFNumberSInt64Type = 4;
+        const long CS_ENFORCEMENT = 0x00001000;
+
+        nint secLib = 0;
+        nint selfCode = 0;
+        nint info = 0;
+        try
+        {
+            if (!NativeLibrary.TryLoad(SecurityFramework, out secLib))
+                return true;
+
+            if (!NativeLibrary.TryGetExport(secLib, "kSecCodeInfoStatus", out nint statusKeySym))
+                return true;
+
+            nint statusKey = *(nint*)statusKeySym;
+            if (statusKey == 0)
+                return true;
+
+            int rc = NativeMemoryInterop.MacOS.SecCodeCopySelf(kSecCSDefaultFlags, &selfCode);
+            if (rc == errSecCSUnsigned)
+                return false;
+            if (rc != errSecSuccess || selfCode == 0)
+                return true;
+
+            rc = NativeMemoryInterop.MacOS.SecCodeCopySigningInformation(selfCode, kSecCSDynamicInformation, &info);
+            if (rc == errSecCSUnsigned)
+                return false;
+            if (rc != errSecSuccess || info == 0)
+                return true;
+
+            nint statusNum = NativeMemoryInterop.MacOS.CFDictionaryGetValue(info, statusKey);
+            if (statusNum != 0)
+            {
+                long csStatus = 0;
+                if (NativeMemoryInterop.MacOS.CFNumberGetValue(statusNum, kCFNumberSInt64Type, &csStatus) != 0)
+                    return (csStatus & CS_ENFORCEMENT) != 0;
+            }
+
+            // Per Apple SecCode.h: unsigned binaries succeed with a dictionary omitting kSecCodeInfoIdentifier.
+            if (NativeLibrary.TryGetExport(secLib, "kSecCodeInfoIdentifier", out nint idKeySym))
+            {
+                nint idKey = *(nint*)idKeySym;
+                if (idKey != 0 && NativeMemoryInterop.MacOS.CFDictionaryGetValue(info, idKey) == 0)
+                    return false;
+            }
+
+            return true;
+        }
+        catch
+        {
+            return true;
+        }
+        finally
+        {
+            if (info != 0) NativeMemoryInterop.MacOS.CFRelease(info);
+            if (selfCode != 0) NativeMemoryInterop.MacOS.CFRelease(selfCode);
+            if (secLib != 0) NativeLibrary.Free(secLib);
+        }
+    }
+
+    private static bool ProbeDualMapRemap()
+    {
+        const int PROT_READ = 0x1;
+        const int PROT_WRITE = 0x2;
+        const int PROT_EXEC = 0x4;
+        const int MAP_PRIVATE = 0x0002;
+        const int MAP_ANON = 0x1000;
+        const int VM_FLAGS_ANYWHERE = 0x0001;
+        const uint VM_INHERIT_COPY = 1;
+
+        nuint pageSize = (nuint)Math.Max(Environment.SystemPageSize, 4096);
+        nint rw = NativeMemoryInterop.Mmap(0, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (rw == -1 || rw == 0)
+            return false;
+
+        nint rx = 0;
+        try
+        {
+            uint task = NativeMemoryInterop.MachTaskSelf();
+            ulong rxAddr = 0;
+            int curProt = 0;
+            int maxProt = 0;
+            int kr = NativeMemoryInterop.MachVmRemap(
+                task,
+                &rxAddr,
+                pageSize,
+                0,
+                VM_FLAGS_ANYWHERE,
+                task,
+                (ulong)rw,
+                copy: 0,
+                &curProt,
+                &maxProt,
+                VM_INHERIT_COPY);
+            if (kr != 0 || rxAddr == 0)
+                return false;
+
+            rx = (nint)rxAddr;
+            if (rx == rw || NativeMemoryInterop.Mprotect(rx, pageSize, PROT_READ | PROT_EXEC) != 0)
+                return false;
+
+            // Verify RW and RX virtual addresses alias the same physical page without triggering a fault.
+            const uint probeSentinel = 0xD65F03C0u;
+            *(uint*)rw = probeSentinel;
+            Thread.MemoryBarrier();
+            if (ArmBase.Arm64.IsSupported)
+                NativeMemoryInterop.SysIcacheInvalidate(rx, sizeof(uint));
+
+            return *(uint*)rx == probeSentinel;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            if (rx != 0) NativeMemoryInterop.Munmap(rx, pageSize);
+            NativeMemoryInterop.Munmap(rw, pageSize);
+        }
+    }
+
+    private static bool ProbeStandaloneMprotect()
+    {
+        const int PROT_READ = 0x1;
+        const int PROT_WRITE = 0x2;
+        const int PROT_EXEC = 0x4;
+        const int MAP_PRIVATE = 0x0002;
+        const int MAP_ANON = 0x1000;
+
+        nuint pageSize = (nuint)Math.Max(Environment.SystemPageSize, 4096);
+        nint ptr = NativeMemoryInterop.Mmap(0, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (ptr == -1 || ptr == 0)
+            return false;
+
+        try
+        {
+            *(uint*)ptr = 0xD65F03C0u;
+            if (NativeMemoryInterop.Mprotect(ptr, pageSize, PROT_READ | PROT_EXEC) != 0)
+                return false;
+            if (ArmBase.Arm64.IsSupported)
+                NativeMemoryInterop.SysIcacheInvalidate(ptr, pageSize);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            NativeMemoryInterop.Munmap(ptr, pageSize);
+        }
+    }
+
+    private static bool ProbeMapJit()
+    {
+        const int PROT_READ = 0x1;
+        const int PROT_WRITE = 0x2;
+        const int PROT_EXEC = 0x4;
+        const int MAP_PRIVATE = 0x0002;
+        const int MAP_ANON = 0x1000;
+        const int MAP_JIT = 0x0800;
+
+        nuint pageSize = (nuint)Math.Max(Environment.SystemPageSize, 4096);
+        nint ptr = NativeMemoryInterop.Mmap(0, pageSize, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+        if (ptr == -1 || ptr == 0)
+            return false;
+
+        NativeMemoryInterop.Munmap(ptr, pageSize);
+        return true;
+    }
+}
+
+/// <summary>
 /// A single dual-mapped (RW + RX) or macOS MAP_JIT executable slab with atomic ref-counting.
 /// Freed automatically once the arena rotates past it AND all ExecutableCodeBlocks allocated from it are disposed.
 /// </summary>
@@ -317,8 +562,15 @@ internal sealed unsafe class DualMappedSlab
         if (OperatingSystem.IsWindows())
             return TryCreateWindowsDualMap(size, ownerArena);
 
-        if (OperatingSystem.IsMacOS() && ArmBase.Arm64.IsSupported)
-            return TryCreateMacArm64Jit(size, ownerArena);
+        if (OperatingSystem.IsMacOS())
+        {
+            return MacExecutableMemoryCapabilities.Strategy switch
+            {
+                MacExecMemoryStrategy.DualMapRemap => TryCreateMacDualMap(size, ownerArena),
+                MacExecMemoryStrategy.MapJit => TryCreateMacMapJit(size, ownerArena),
+                _ => null,
+            };
+        }
 
         return null;
     }
@@ -396,8 +648,58 @@ internal sealed unsafe class DualMappedSlab
         return new DualMappedSlab(rw, rx, size, hMap, isMacArm64Jit: false, ownerArena);
     }
 
-    private static DualMappedSlab? TryCreateMacArm64Jit(nuint size, ExecutableCodeArena ownerArena)
+    private static DualMappedSlab? TryCreateMacDualMap(nuint size, ExecutableCodeArena ownerArena)
     {
+        const int PROT_READ = 0x1;
+        const int PROT_WRITE = 0x2;
+        const int PROT_EXEC = 0x4;
+        const int MAP_PRIVATE = 0x0002;
+        const int MAP_ANON = 0x1000;
+        const int VM_FLAGS_ANYWHERE = 0x0001;
+        const uint VM_INHERIT_COPY = 1;
+
+        nint rw = NativeMemoryInterop.Mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (rw == -1 || rw == 0)
+            return null;
+
+        uint task = NativeMemoryInterop.MachTaskSelf();
+        ulong rxAddr = 0;
+        int curProt = 0;
+        int maxProt = 0;
+        int kr = NativeMemoryInterop.MachVmRemap(
+            task,
+            &rxAddr,
+            size,
+            0,
+            VM_FLAGS_ANYWHERE,
+            task,
+            (ulong)rw,
+            copy: 0,
+            &curProt,
+            &maxProt,
+            VM_INHERIT_COPY);
+        if (kr != 0 || rxAddr == 0)
+        {
+            NativeMemoryInterop.Munmap(rw, size);
+            return null;
+        }
+
+        nint rx = (nint)rxAddr;
+        if (rx == rw || NativeMemoryInterop.Mprotect(rx, size, PROT_READ | PROT_EXEC) != 0)
+        {
+            NativeMemoryInterop.Munmap(rx, size);
+            NativeMemoryInterop.Munmap(rw, size);
+            return null;
+        }
+
+        return new DualMappedSlab(rw, rx, size, 0, isMacArm64Jit: false, ownerArena);
+    }
+
+    private static DualMappedSlab? TryCreateMacMapJit(nuint size, ExecutableCodeArena ownerArena)
+    {
+        if (ArmBase.Arm64.IsSupported && RuntimeFeature.IsDynamicCodeCompiled)
+            return null;
+
         const int PROT_READ = 0x1;
         const int PROT_WRITE = 0x2;
         const int PROT_EXEC = 0x4;
@@ -409,7 +711,7 @@ internal sealed unsafe class DualMappedSlab
         if (ptr == -1 || ptr == 0)
             return null;
 
-        return new DualMappedSlab(ptr, ptr, size, 0, isMacArm64Jit: true, ownerArena);
+        return new DualMappedSlab(ptr, ptr, size, 0, isMacArm64Jit: ArmBase.Arm64.IsSupported, ownerArena);
     }
 
     public bool TryBumpAllocate(int alignedLength, out int offset)
@@ -446,6 +748,8 @@ internal sealed unsafe class DualMappedSlab
 
         if (OperatingSystem.IsWindows())
             NativeMemoryInterop.Win32.FlushInstructionCache(NativeMemoryInterop.Win32.GetCurrentProcess(), _rxBase + offset, (nuint)code.Length);
+        else if (OperatingSystem.IsMacOS() && ArmBase.Arm64.IsSupported)
+            NativeMemoryInterop.SysIcacheInvalidate(_rxBase + offset, (nuint)code.Length);
         else if (ArmBase.Arm64.IsSupported)
             NativeMemoryInterop.ClearCacheLinux(_rxBase + offset, _rxBase + offset + code.Length);
     }
@@ -580,34 +884,58 @@ internal sealed unsafe class ExecutableCodeBlock : IDisposable
         const int MAP_ANON = 0x1000;
         const int MAP_JIT = 0x0800;
 
-        bool isArm64 = ArmBase.Arm64.IsSupported;
-        int flags = MAP_PRIVATE | MAP_ANON | (isArm64 ? MAP_JIT : 0);
-        int prot = isArm64 ? (PROT_READ | PROT_WRITE | PROT_EXEC) : (PROT_READ | PROT_WRITE);
+        MacExecMemoryStrategy strategy = MacExecutableMemoryCapabilities.Strategy;
+        if (strategy == MacExecMemoryStrategy.Unsupported)
+            throw new PlatformNotSupportedException("Dynamic executable memory allocation is not permitted by this macOS host's code-signing/entitlement policy.");
 
-        nint ptr = NativeMemoryInterop.Mmap(0, allocSize, prot, flags, -1, 0);
-        if (ptr == -1 || ptr == 0)
-            throw new OutOfMemoryException($"mmap failed with errno {Marshal.GetLastPInvokeError()}.");
+        if (strategy is MacExecMemoryStrategy.DualMapRemap or MacExecMemoryStrategy.StandaloneMprotect)
+        {
+            nint ptr = NativeMemoryInterop.Mmap(0, allocSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (ptr == -1 || ptr == 0)
+                throw new OutOfMemoryException($"mmap failed with errno {Marshal.GetLastPInvokeError()}.");
+
+            try
+            {
+                code.CopyTo(new Span<byte>((void*)ptr, code.Length));
+                if (NativeMemoryInterop.Mprotect(ptr, allocSize, PROT_READ | PROT_EXEC) != 0)
+                    throw new InvalidOperationException($"mprotect(RX) failed with errno {Marshal.GetLastPInvokeError()}.");
+                if (ArmBase.Arm64.IsSupported)
+                    NativeMemoryInterop.SysIcacheInvalidate(ptr, allocSize);
+                return new ExecutableCodeBlock(ptr, allocSize, code.Length, null, ownerArena);
+            }
+            catch
+            {
+                NativeMemoryInterop.Munmap(ptr, allocSize);
+                throw;
+            }
+        }
+
+        // strategy == MacExecMemoryStrategy.MapJit
+        if (ArmBase.Arm64.IsSupported && RuntimeFeature.IsDynamicCodeCompiled)
+            throw new PlatformNotSupportedException("MAP_JIT with pthread_jit_write_protect_np cannot be invoked safely from CoreCLR-JIT'd managed code on Apple Silicon.");
+
+        nint jitPtr = NativeMemoryInterop.Mmap(0, allocSize, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+        if (jitPtr == -1 || jitPtr == 0)
+            throw new OutOfMemoryException($"mmap(MAP_JIT) failed with errno {Marshal.GetLastPInvokeError()}.");
 
         try
         {
             if (ArmBase.Arm64.IsSupported)
             {
                 NativeMemoryInterop.PthreadJitWriteProtectNp(0);
-                try { code.CopyTo(new Span<byte>((void*)ptr, code.Length)); }
+                try { code.CopyTo(new Span<byte>((void*)jitPtr, code.Length)); }
                 finally { NativeMemoryInterop.PthreadJitWriteProtectNp(1); }
-                NativeMemoryInterop.SysIcacheInvalidate(ptr, allocSize);
+                NativeMemoryInterop.SysIcacheInvalidate(jitPtr, allocSize);
             }
             else
             {
-                code.CopyTo(new Span<byte>((void*)ptr, code.Length));
-                if (NativeMemoryInterop.Mprotect(ptr, allocSize, PROT_READ | PROT_EXEC) != 0)
-                    throw new InvalidOperationException($"mprotect(RX) failed with errno {Marshal.GetLastPInvokeError()}.");
+                code.CopyTo(new Span<byte>((void*)jitPtr, code.Length));
             }
-            return new ExecutableCodeBlock(ptr, allocSize, code.Length, null, ownerArena);
+            return new ExecutableCodeBlock(jitPtr, allocSize, code.Length, null, ownerArena);
         }
         catch
         {
-            NativeMemoryInterop.Munmap(ptr, allocSize);
+            NativeMemoryInterop.Munmap(jitPtr, allocSize);
             throw;
         }
     }
@@ -736,6 +1064,23 @@ internal static unsafe partial class NativeMemoryInterop
     [LibraryImport("libc", EntryPoint = "munmap", SetLastError = true)]
     public static partial int Munmap(nint addr, nuint length);
 
+    [LibraryImport("libSystem.B.dylib", EntryPoint = "mach_task_self")]
+    public static partial uint MachTaskSelf();
+
+    [LibraryImport("libSystem.B.dylib", EntryPoint = "mach_vm_remap")]
+    public static partial int MachVmRemap(
+        uint targetTask,
+        ulong* targetAddress,
+        ulong size,
+        ulong mask,
+        int flags,
+        uint srcTask,
+        ulong srcAddress,
+        int copy,
+        int* curProtection,
+        int* maxProtection,
+        uint inheritance);
+
     [LibraryImport("libSystem.B.dylib", EntryPoint = "pthread_jit_write_protect_np")]
     public static partial void PthreadJitWriteProtectNp(int enabled);
 
@@ -744,6 +1089,27 @@ internal static unsafe partial class NativeMemoryInterop
 
     [LibraryImport("libgcc_s.so.1", EntryPoint = "__clear_cache")]
     public static partial void ClearCacheLinux(nint begin, nint end);
+
+    internal static unsafe partial class MacOS
+    {
+        private const string SecurityFramework = "/System/Library/Frameworks/Security.framework/Security";
+        private const string CoreFoundationFramework = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation";
+
+        [LibraryImport(SecurityFramework, EntryPoint = "SecCodeCopySelf")]
+        public static partial int SecCodeCopySelf(uint flags, nint* self);
+
+        [LibraryImport(SecurityFramework, EntryPoint = "SecCodeCopySigningInformation")]
+        public static partial int SecCodeCopySigningInformation(nint code, uint flags, nint* information);
+
+        [LibraryImport(CoreFoundationFramework, EntryPoint = "CFDictionaryGetValue")]
+        public static partial nint CFDictionaryGetValue(nint theDict, nint key);
+
+        [LibraryImport(CoreFoundationFramework, EntryPoint = "CFNumberGetValue")]
+        public static partial byte CFNumberGetValue(nint number, nint theType, long* valuePtr);
+
+        [LibraryImport(CoreFoundationFramework, EntryPoint = "CFRelease")]
+        public static partial void CFRelease(nint cf);
+    }
 
     internal static unsafe partial class Win32
     {
