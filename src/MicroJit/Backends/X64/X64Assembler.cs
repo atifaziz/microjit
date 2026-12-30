@@ -446,9 +446,23 @@ internal sealed class X64Assembler
         EmitModRmMem((int)dst, baseReg, disp);
     }
 
+    public void Lea32(X64Reg dst, X64Reg baseReg, int disp)
+    {
+        EmitRex(false, (int)dst, 0, (int)baseReg);
+        Emit8(0x8D);
+        EmitModRmMem((int)dst, baseReg, disp);
+    }
+
     public void LeaSib(X64Reg dst, X64Reg baseReg, X64Reg indexReg, int scaleShift = 0, int disp = 0)
     {
         EmitRex(true, (int)dst, (int)indexReg, (int)baseReg);
+        Emit8(0x8D);
+        EmitModRmSib((int)dst, baseReg, indexReg, scaleShift, disp);
+    }
+
+    public void Lea32Sib(X64Reg dst, X64Reg baseReg, X64Reg indexReg, int scaleShift = 0, int disp = 0)
+    {
+        EmitRex(false, (int)dst, (int)indexReg, (int)baseReg);
         Emit8(0x8D);
         EmitModRmSib((int)dst, baseReg, indexReg, scaleShift, disp);
     }
@@ -554,6 +568,53 @@ internal sealed class X64Assembler
         Emit8(0xF6);
         EmitModRmMem(0, baseReg, disp);
         Emit8(imm);
+    }
+
+    /// <summary>
+    /// Subtracts <paramref name="bytes"/> from <see cref="X64Reg.Rsp"/>, emitting inline Windows 4 KB
+    /// stack guard-page probes (<c>__chkstk</c> equivalent) whenever <paramref name="isWindows"/> is true
+    /// and <paramref name="bytes"/> is at least one 4 KB page so large stack frames never skip a guard page.
+    /// Clobbers <paramref name="scratch"/> (default <see cref="X64Reg.R11"/>) and flags only when probing.
+    /// </summary>
+    public void SubRsp(int bytes, bool isWindows, X64Reg scratch = X64Reg.R11)
+    {
+        if (bytes <= 0)
+            return;
+
+        if (!isWindows || bytes < 4096)
+        {
+            SubImm64(X64Reg.Rsp, bytes);
+            return;
+        }
+
+        const int pageSize = 4096;
+        int pages = bytes / pageSize;
+        int rem = bytes % pageSize;
+
+        if (pages <= 3)
+        {
+            for (int p = 0; p < pages; p++)
+            {
+                SubImm64(X64Reg.Rsp, pageSize);
+                TestMem8Imm(X64Reg.Rsp, 0, 0);
+            }
+        }
+        else
+        {
+            MovImm32(scratch, pages);
+            int lblProbe = CreateLabel();
+            BindLabel(lblProbe);
+            SubImm64(X64Reg.Rsp, pageSize);
+            TestMem8Imm(X64Reg.Rsp, 0, 0);
+            SubImm32(scratch, 1);
+            Jcc(X64Cond.NE, lblProbe);
+        }
+
+        if (rem > 0)
+        {
+            SubImm64(X64Reg.Rsp, rem);
+            TestMem8Imm(X64Reg.Rsp, 0, 0);
+        }
     }
 
     public void SubMem64Imm(X64Reg baseReg, int disp, int imm)
@@ -668,8 +729,29 @@ internal sealed class X64Assembler
 
     // --- Branches & Calls ---
 
+    public bool EnableShortBranches { get; set; }
+
     public void Jmp(int labelId)
     {
+        if (EnableShortBranches)
+        {
+            var entry = _labels[labelId];
+            if (entry.Offset >= 0)
+            {
+                int rel8 = entry.Offset - (_pos + 2);
+                if (rel8 >= sbyte.MinValue && rel8 <= sbyte.MaxValue)
+                {
+                    if (!entry.Referenced)
+                    {
+                        entry.Referenced = true;
+                        _labels[labelId] = entry;
+                    }
+                    Emit8(0xEB);
+                    Emit8((byte)(sbyte)rel8);
+                    return;
+                }
+            }
+        }
         Emit8(0xE9);
         int patchOff = _pos;
         Emit32(0);
@@ -678,6 +760,25 @@ internal sealed class X64Assembler
 
     public void Jcc(X64Cond cond, int labelId)
     {
+        if (EnableShortBranches)
+        {
+            var entry = _labels[labelId];
+            if (entry.Offset >= 0)
+            {
+                int rel8 = entry.Offset - (_pos + 2);
+                if (rel8 >= sbyte.MinValue && rel8 <= sbyte.MaxValue)
+                {
+                    if (!entry.Referenced)
+                    {
+                        entry.Referenced = true;
+                        _labels[labelId] = entry;
+                    }
+                    Emit8((byte)(0x70 + (byte)cond));
+                    Emit8((byte)(sbyte)rel8);
+                    return;
+                }
+            }
+        }
         Emit8(0x0F);
         Emit8((byte)(0x80 + (byte)cond));
         int patchOff = _pos;
@@ -698,6 +799,13 @@ internal sealed class X64Assembler
         EmitRex(false, 0, 0, (int)reg);
         Emit8(0xFF);
         EmitModRmReg(4, (int)reg);
+    }
+
+    public void JmpMem(X64Reg baseReg, int disp)
+    {
+        EmitRex(false, 0, 0, (int)baseReg);
+        Emit8(0xFF);
+        EmitModRmMem(4, baseReg, disp);
     }
 
     public void CallReg(X64Reg reg)

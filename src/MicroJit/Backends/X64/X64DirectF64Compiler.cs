@@ -127,8 +127,11 @@ internal static class X64DirectF64Compiler
         bool hasTzcnt,
         bool hasPopcnt,
         bool hasFma,
-        bool hasLibmCalls)
+        bool hasLibmCalls,
+        OptimizationOptions optimization = default,
+        nint tierCounterAddress = 0)
     {
+        bool enableMagicDiv = optimization.EnableMagicConstantDivision;
         var instrs = fn.Instructions;
         var valTypes = fn.ValueTypes;
         int valCount = valTypes.Length;
@@ -315,8 +318,7 @@ internal static class X64DirectF64Compiler
             }
         }
 
-        // Determine MustHome values and conservative peak register pressure for zero-frame elision.
-        bool anyMustHome = false;
+        // Determine MustHome values and conservative peak register pressure for spill-slot elision.
         for (int v = 0; v < valCount; v++)
         {
             int defIdx = defIndex[v];
@@ -331,7 +333,6 @@ internal static class X64DirectF64Compiler
                     vals[v].MustHome = true;
                     vals[v].StackOff = nextSlotOff;
                     nextSlotOff += 8;
-                    anyMustHome = true;
                 }
             }
         }
@@ -373,10 +374,10 @@ internal static class X64DirectF64Compiler
                 ReleaseTracking(ins.Src2, i, valCount, valTypes, isTrackedLive, lastUseIndex, ref curLiveGprs, ref curLiveXmms);
         }
 
-        bool canElideFrame = !hasLibmCalls && nextSlotOff == 0 && !anyMustHome
-            && maxLiveGprs <= cacheGprs.Length && maxLiveXmms <= cacheXmms.Length;
+        bool needsGprSpillSlots = maxLiveGprs > cacheGprs.Length;
+        bool needsXmmSpillSlots = maxLiveXmms > cacheXmms.Length;
 
-        if (!canElideFrame)
+        if (needsGprSpillSlots || needsXmmSpillSlots)
         {
             for (int v = 0; v < valCount; v++)
             {
@@ -384,8 +385,12 @@ internal static class X64DirectF64Compiler
                 if (!vals[v].MustHome && vals[v].RemainingUses > 0
                     && (defIdx < 0 || instrs[defIdx].Op is not (IrOp.Arg or IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64)))
                 {
-                    vals[v].StackOff = nextSlotOff;
-                    nextSlotOff += 8;
+                    bool isFp = valTypes[v] is IrType.F64 or IrType.F32;
+                    if (isFp ? needsXmmSpillSlots : needsGprSpillSlots)
+                    {
+                        vals[v].StackOff = nextSlotOff;
+                        nextSlotOff += 8;
+                    }
                 }
             }
         }
@@ -474,8 +479,13 @@ internal static class X64DirectF64Compiler
         bool canReuseArgXmmsInPlace = keepArgsInIncomingXmms && fn.LabelCount == 0;
 
         // --- Ultra-Thin Prologue (ZERO callee-saved pushes, ZERO RBP, ZERO NativeExecContext!) ---
+        if (tierCounterAddress != 0)
+        {
+            asm.MovImm64(Tmp0, tierCounterAddress);
+            asm.SubMem64Imm(Tmp0, 0, 1);
+        }
         if (frameSize > 0)
-            asm.SubImm64(X64Reg.Rsp, frameSize);
+            asm.SubRsp(frameSize, isWindows);
 
         if (!keepArgsInIncomingXmms)
         {
@@ -838,7 +848,7 @@ internal static class X64DirectF64Compiler
 
         bool CanAliasPinnedLocal(int defIdx, int localIdx, int lastUse)
         {
-            if (lastUse <= defIdx) return false;
+            if (lastUse <= defIdx || lastUse - defIdx > 32) return false;
             for (int k = defIdx + 1; k <= lastUse; k++)
             {
                 var op = instrs[k].Op;
@@ -1088,7 +1098,7 @@ internal static class X64DirectF64Compiler
                             DefineGprResult(ins.Dest, Tmp3, false);
                         }
                     }
-                    else
+                    else if (enableMagicDiv)
                     {
                         long m = (long)(ulong.MaxValue / ad + 1);
                         asm.Movsxd(X64Reg.Rax, Tmp3);
@@ -1108,6 +1118,14 @@ internal static class X64DirectF64Compiler
                             asm.Sub32(Tmp3, Tmp0);
                             DefineGprResult(ins.Dest, Tmp3, false);
                         }
+                    }
+                    else
+                    {
+                        asm.Mov32(X64Reg.Rax, Tmp3);
+                        asm.Cdq();
+                        asm.MovImm32(Tmp1, dS32);
+                        asm.Idiv32(Tmp1);
+                        DefineGprResult(ins.Dest, ins.Op == IrOp.DivSI32 ? X64Reg.Rax : X64Reg.Rdx, false);
                     }
                     break;
                 }
@@ -1137,7 +1155,7 @@ internal static class X64DirectF64Compiler
                         if (ins.Op == IrOp.DivUI32) { asm.Shr32Imm(Tmp3, (byte)k); DefineGprResult(ins.Dest, Tmp3, false); }
                         else { asm.AndImm32(Tmp3, (int)(ud - 1)); DefineGprResult(ins.Dest, Tmp3, false); }
                     }
-                    else
+                    else if (enableMagicDiv)
                     {
                         ulong m = ulong.MaxValue / ud + 1;
                         asm.Mov32(X64Reg.Rax, Tmp3);
@@ -1153,6 +1171,14 @@ internal static class X64DirectF64Compiler
                             asm.Sub32(Tmp3, Tmp0);
                             DefineGprResult(ins.Dest, Tmp3, false);
                         }
+                    }
+                    else
+                    {
+                        asm.Mov32(X64Reg.Rax, Tmp3);
+                        asm.Xor32(X64Reg.Rdx, X64Reg.Rdx);
+                        asm.MovImm32(Tmp1, (int)ud);
+                        asm.Div32(Tmp1);
+                        DefineGprResult(ins.Dest, ins.Op == IrOp.DivUI32 ? X64Reg.Rax : X64Reg.Rdx, false);
                     }
                     break;
                 }
