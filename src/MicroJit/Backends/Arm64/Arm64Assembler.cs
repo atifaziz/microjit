@@ -451,6 +451,10 @@ internal sealed class Arm64Assembler
     public void SubImm64(Arm64Reg dst, Arm64Reg src, int imm12)
         => EmitU32(0xD100_0000u | (EncodeImm12(imm12) << 10) | ((uint)src << 5) | (uint)dst);
 
+    // SUB Xd|SP, Xn|SP, #imm12, LSL #12
+    public void SubImm64Lsl12(Arm64Reg dst, Arm64Reg src, int imm12)
+        => EmitU32(0xD140_0000u | (EncodeImm12(imm12) << 10) | ((uint)src << 5) | (uint)dst);
+
     public void AddImm32(Arm64Reg dst, Arm64Reg src, int imm12)
         => EmitU32(0x1100_0000u | (EncodeImm12(imm12) << 10) | ((uint)src << 5) | (uint)dst);
 
