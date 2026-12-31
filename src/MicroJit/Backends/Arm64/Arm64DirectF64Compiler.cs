@@ -73,31 +73,6 @@ internal static class Arm64DirectF64Compiler
         public long ConstVal;
     }
 
-    private const int StackProbePageSize = 4096;
-
-    /// <summary>
-    /// Allocates <paramref name="localAreaSize"/> (16-byte aligned) bytes below SP. Areas of a page or more are
-    /// allocated one 4 KB page at a time, touching each page in order, so the OS stack guard page (Windows) is never
-    /// skipped and stack growth or overflow is detected reliably. Clobbers X9 (Tmp0), which carries no incoming argument.
-    /// </summary>
-    private static void EmitProbedStackAlloc(Arm64Assembler asm, int localAreaSize)
-    {
-        int pages = localAreaSize / StackProbePageSize;
-        int remainder = localAreaSize % StackProbePageSize;
-        if (pages > 0)
-        {
-            int lblProbe = asm.CreateLabel();
-            asm.MovImm64(Tmp0, pages);
-            asm.BindLabel(lblProbe);
-            asm.SubImm64Lsl12(Arm64Reg.Sp, Arm64Reg.Sp, StackProbePageSize >> 12);
-            asm.Str64(Arm64Reg.Xzr, Arm64Reg.Sp, 0);
-            asm.SubImm64(Tmp0, Tmp0, 1);
-            asm.Cbnz(true, Tmp0, lblProbe);
-        }
-        if (remainder > 0)
-            asm.SubImm64(Arm64Reg.Sp, Arm64Reg.Sp, remainder);
-    }
-
     private static void MarkUse(int v, int instrIdx, ValState[] vals, int[] lastUseIndex)
     {
         if (v < 0) return;
@@ -374,7 +349,7 @@ internal static class Arm64DirectF64Compiler
         }
 
         if (localAreaSize > 0)
-            EmitProbedStackAlloc(asm, localAreaSize);
+            asm.SubSpProbed(localAreaSize, Tmp0);
 
         if (!keepArgsInIncomingFps && !keepArgsInIncomingGprs)
         {

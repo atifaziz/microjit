@@ -455,6 +455,30 @@ internal sealed class Arm64Assembler
     public void SubImm64Lsl12(Arm64Reg dst, Arm64Reg src, int imm12)
         => EmitU32(0xD140_0000u | (EncodeImm12(imm12) << 10) | ((uint)src << 5) | (uint)dst);
 
+    /// <summary>
+    /// Lowers SP by <paramref name="bytes"/> (a multiple of 16). Allocations of a 4 KB page or more are made one page
+    /// at a time, touching each page in order, so the Windows stack guard page is never skipped and a nearly full
+    /// stack faults cleanly instead of jumping past its guard area. Clobbers <paramref name="scratch"/>.
+    /// </summary>
+    public void SubSpProbed(int bytes, Arm64Reg scratch)
+    {
+        const int pageSize = 4096;
+        int pages = bytes / pageSize;
+        int remainder = bytes % pageSize;
+        if (pages > 0)
+        {
+            int lblProbe = CreateLabel();
+            MovImm64(scratch, pages);
+            BindLabel(lblProbe);
+            SubImm64Lsl12(Arm64Reg.Sp, Arm64Reg.Sp, pageSize >> 12);
+            Str64(Arm64Reg.Xzr, Arm64Reg.Sp, 0);
+            SubImm64(scratch, scratch, 1);
+            Cbnz(true, scratch, lblProbe);
+        }
+        if (remainder > 0)
+            SubImm64(Arm64Reg.Sp, Arm64Reg.Sp, remainder);
+    }
+
     public void AddImm32(Arm64Reg dst, Arm64Reg src, int imm12)
         => EmitU32(0x1100_0000u | (EncodeImm12(imm12) << 10) | ((uint)src << 5) | (uint)dst);
 

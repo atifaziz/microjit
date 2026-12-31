@@ -449,6 +449,35 @@ public sealed class DirectF64AndTranscendentalTests
 
     [Theory]
     [MemberData(nameof(BackendTestData.AllBackends), MemberType = typeof(BackendTestData))]
+    public void BaselineAbi_LargeStackFrames_ProbeEachPageAndExecute(JitBackendKind backend)
+    {
+        // A loop disqualifies the direct ABI; 600 stack-homed locals give a ~4.8 KB baseline frame.
+        var mb = new IrModuleBuilder();
+        var fn = mb.DefineFunction("large_frame_baseline", IrType.I64, IrType.I64);
+        var locs = new LocalI64[600];
+        for (int l = 0; l < locs.Length; l++)
+            locs[l] = fn.DeclareLocalI64();
+        var last = locs[^1];
+        fn.StoreLocal(last, fn.ArgI64(0));
+        fn.While(() => fn.GtS(fn.LoadLocal(last), fn.ConstI64(0)), () =>
+            fn.StoreLocal(last, fn.Sub(fn.LoadLocal(last), fn.ConstI64(1))));
+        fn.Return(fn.Add(fn.LoadLocal(last), fn.ConstI64(7)));
+        var ir = mb.Build();
+
+        // ARM64: sub sp, sp, #1, lsl #12 ; str xzr, [sp]
+        byte[] arm64PageProbe = [0xFF, 0x07, 0x40, 0xD1, 0xFF, 0x03, 0x00, 0xF9];
+        Assert.True(JitCompiler.EmitArm64MachineCode(ir).AsSpan().IndexOf(arm64PageProbe) >= 0,
+            "ARM64 baseline prologue must probe each page of a large frame.");
+
+        using var mod = JitCompiler.Compile(ir, null, backend);
+        var f = mod.GetFunction("large_frame_baseline");
+        if (backend == JitBackendKind.NativeJit)
+            Assert.False(f.UsesDirectAbi);
+        Assert.Equal(7L, f.InvokeI64(5));
+    }
+
+    [Theory]
+    [MemberData(nameof(BackendTestData.AllBackends), MemberType = typeof(BackendTestData))]
     public void FusedEqNeF64Branches_And_DirectF64ArgReuseAndDiamonds_PreserveNaNAndParameterParity(JitBackendKind backend)
     {
         var mb = new IrModuleBuilder();

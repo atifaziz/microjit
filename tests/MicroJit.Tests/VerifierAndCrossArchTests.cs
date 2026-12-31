@@ -468,7 +468,7 @@ public sealed class VerifierAndCrossArchTests
         byte[] arm64 = JitCompiler.EmitArm64MachineCode(mb.Build());
         Assert.Equal(0, arm64.Length % 4);
 
-        bool hasSubSpExt = false;  // SUB SP, SP, X9, UXTX #0  = 0xCB29_63FF
+        bool hasSubSpPageProbe = false; // SUB SP, SP, #1, LSL #12 = 0xD140_07FF ; STR XZR, [SP] = 0xF900_03FF
         bool hasAddSpExt = false;  // ADD X14, SP, X14, UXTX #0 = 0x8B2E_63EE
         bool hasBogusSubXzr = false;
         bool hasBogusAddXzr = false;
@@ -476,13 +476,15 @@ public sealed class VerifierAndCrossArchTests
         for (int off = 0; off < arm64.Length; off += 4)
         {
             uint insn = BinaryPrimitives.ReadUInt32LittleEndian(arm64.AsSpan(off, 4));
-            if (insn == 0xCB29_63FFu) hasSubSpExt = true;
+            if (insn == 0xD140_07FFu && off + 8 <= arm64.Length
+                && BinaryPrimitives.ReadUInt32LittleEndian(arm64.AsSpan(off + 4, 4)) == 0xF900_03FFu)
+                hasSubSpPageProbe = true;
             if (insn == 0x8B2E_63EEu) hasAddSpExt = true;
             if (insn == 0xCB09_03FFu) hasBogusSubXzr = true;
             if (insn == 0x8B0E_03EEu) hasBogusAddXzr = true;
         }
 
-        Assert.True(hasSubSpExt, "Expected extended-register SUB SP, SP, X9 for >4095 byte frame.");
+        Assert.True(hasSubSpPageProbe, "Expected page-by-page probed SUB SP, SP, #4096 for >4095 byte frame.");
         Assert.True(hasAddSpExt, "Expected extended-register ADD X14, SP, X14 for >32KB stack slot addressing.");
         Assert.False(hasBogusSubXzr, "Must never emit shifted-register SUB XZR, XZR, X9 for SP adjustment.");
         Assert.False(hasBogusAddXzr, "Must never emit shifted-register ADD X14, XZR, X14 for SP slot addressing.");

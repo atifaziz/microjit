@@ -1150,7 +1150,9 @@ internal static class DifferentialFuzzTargets
                 $"Win64 ABI probe failed: {ex.GetType().Name}: {ex.Message}"));
         }
 
-        // 3) ARM64 large-frame SP arithmetic probe (> 4095 byte stack frame must emit extended-register SUB SP, SP, X9 = 0xCB2963FF, NOT shifted-register SUB XZR, XZR, X9 = 0xCB0903FF!)
+        // 3) ARM64 large-frame SP arithmetic probe (> 4095 byte stack frame must lower SP page by page with
+        //    SUB SP, SP, #1, LSL #12 = 0xD14007FF followed by STR XZR, [SP] = 0xF90003FF, and must NOT emit
+        //    shifted-register SUB XZR, XZR, X9 = 0xCB0903FF, which leaves SP unchanged!)
         try
         {
             var mb = new IrModuleBuilder();
@@ -1162,20 +1164,22 @@ internal static class DifferentialFuzzTargets
             fn.Return(fn.LoadLocal(locs[599]));
 
             byte[] arm64 = JitCompiler.EmitArm64MachineCode(mb.Build());
-            bool foundSubSpExt = false;
+            bool foundSubSpPageProbe = false;
             bool foundBogusSubXzr = false;
             int words = Math.Min(20, arm64.Length / 4);
             for (int w = 0; w < words; w++)
             {
                 uint insn = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(arm64.AsSpan(w * 4, 4));
-                if (insn == 0xCB29_63FFu) foundSubSpExt = true;
+                if (insn == 0xD140_07FFu && w + 1 < words
+                    && System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(arm64.AsSpan((w + 1) * 4, 4)) == 0xF900_03FFu)
+                    foundSubSpPageProbe = true;
                 if (insn == 0xCB09_03FFu) foundBogusSubXzr = true;
             }
             checks++;
-            if (!foundSubSpExt || foundBogusSubXzr)
+            if (!foundSubSpPageProbe || foundBogusSubXzr)
             {
                 findings.Add(new FuzzFinding("CrossArchEmitter", iterations + 2, baseSeed,
-                    $"ARM64 large-frame SP probe failed: foundSubSpExt={foundSubSpExt}, foundBogusSubXzr={foundBogusSubXzr}"));
+                    $"ARM64 large-frame SP probe failed: foundSubSpPageProbe={foundSubSpPageProbe}, foundBogusSubXzr={foundBogusSubXzr}"));
             }
         }
         catch (Exception ex)

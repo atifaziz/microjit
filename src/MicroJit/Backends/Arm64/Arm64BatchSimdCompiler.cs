@@ -153,15 +153,7 @@ internal static class Arm64BatchSimdCompiler
         asm.CmpImm(false, Arm64Reg.X5, 0);
         asm.BCond(Arm64Cond.Le, lblEarlyRet);
 
-        if (frameSize <= 4095)
-        {
-            asm.SubImm64(Arm64Reg.Sp, Arm64Reg.Sp, frameSize);
-        }
-        else
-        {
-            asm.MovImm64(Tmp0, frameSize);
-            asm.SubSp(Arm64Reg.Sp, Arm64Reg.Sp, Tmp0);
-        }
+        asm.SubSpProbed(frameSize, Tmp0);
 
         asm.MovImm32(Tmp0, lanes - 1);
         asm.And(false, Tmp0, Arm64Reg.X5, Tmp0);

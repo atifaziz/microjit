@@ -1432,15 +1432,7 @@ internal static class Arm64BaselineCompiler
         if (saveFp14_15)   { offFp14_15 = pairDisp; asm.StpFp(Arm64FpReg.D14, Arm64FpReg.D15, Arm64Reg.Sp, pairDisp); }
 
         if (localAreaSize > 0)
-        {
-            if (localAreaSize <= 4095)
-                asm.SubImm64(Arm64Reg.Sp, Arm64Reg.Sp, localAreaSize);
-            else
-            {
-                asm.MovImm64(Tmp0, localAreaSize);
-                asm.SubSp(Arm64Reg.Sp, Arm64Reg.Sp, Tmp0);
-            }
-        }
+            asm.SubSpProbed(localAreaSize, Tmp0);
 
         // Save ctx & used incoming args X1..X4 + ExtraArgs[4..7]
         asm.Mov64(RegCtx, Arm64Reg.X0);
