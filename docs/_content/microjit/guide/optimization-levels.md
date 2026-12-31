@@ -39,9 +39,10 @@ These pure-C# passes run before backend code generation — benefiting **x86-64*
 | Local-to-SSA forwarding & dead local elimination | `EnableLocalForwarding` | ❌ | ❌ | ✅ | ✅ | ✅ | ✅ |
 | Constant folding, copy prop & strict IEEE-754 algebraic rules | `EnableConstantFoldingAndAlgebraic` | ❌ | ❌ | ✅ | ✅ | ✅ | ✅ |
 | DCE, unreachable block pruning, CFG jump threading & compaction | `EnableDeadCodeAndCfgCleanup` | ❌ | ❌ | ✅ | ✅ | ✅ | ✅ |
-| Dominator-tree GVN & safe load CSE (`DataLoad*`, `CheckBufWindow`, `BufLoad*`) | `EnableValueNumberingAndLoadCse` | ❌ | ❌ | ✅ | ✅ | ✅ | ✅ |
+| Dominator-tree GVN & safe load CSE (`DataLoad*`, `CheckBufWindow`, `BufLoad*`, `CheckNotNull` & exact-type proof folding, `ObjLoadTypeToken + Branch → GuardTypeToken` fusion) | `EnableValueNumberingAndLoadCse` | ❌ | ❌ | ✅ | ✅ | ✅ | ✅ |
 | Diamond branch → `Select` if-conversion *(unlocks `BatchSimd`)* | `EnableIfConversion` | ❌ | ❌ | ✅ | ✅ | ✅ | ✅ |
-| Loop-invariant code motion (LICM) | `EnableLoopInvariantCodeMotion` | ❌ | ❌ | ✅ | ✅ | ❌ | ❌ |
+| Loop-invariant code motion (LICM, including invariant `ObjLoadTypeToken` / `CheckExactType`) | `EnableLoopInvariantCodeMotion` | ❌ | ❌ | ✅ | ✅ | ❌ | ❌ |
+| Tier-1 PGO inline-cache specialization (`RunTypeProfileSpecialization`: Mono/Bi/dominant-Mega arm hoisting) | `TieringOptions.EnableInlineCacheSpecialization` | ❌ | ❌ | ✅ *(tiered)* | ✅ *(tiered)* | ❌ | ❌ |
 | Non-recursive `CallLocal` inlining budget (IR ops) | `MaxInlineInstructions` | `0` | `0` | `25` | `80` | `10` | `4` |
 | Single-caller `CallLocal` inlining | `InlineSingleCaller` | ❌ | ❌ | ✅ | ✅ | ✅ | ❌ |
 | Counted loop unrolling factor *(body ≤ 18 IR ops)* | `MaxLoopUnrollFactor` | `1` | `1` | `1` | `4` | `1` | `1` |
@@ -84,8 +85,8 @@ These pure-C# passes run before backend code generation — benefiting **x86-64*
 
 ### `O2` — Optimizing Speed Tier
 - **Goal**: High steady-state execution speed with JIT-friendly compile times (Cranelift `speed` / QBE / V8 Maglev sweet spot).
-- **What runs**: Full target-independent `IrOptimizer` pipeline (non-recursive `CallLocal` inlining up to 25 ops + single-caller helpers, local-to-SSA promotion and store-to-load forwarding, constant folding and strict IEEE-754 algebraic identities, diamond-branch → `Select` if-conversion, dominator-tree GVN and safe load CSE, loop-invariant code motion, CFG jump threading, DCE, and compaction) followed by hybrid `O(N log N)` **global linear-scan register allocation (LSRA)** across basic blocks and loops, x64 `RBP` frame-pointer omission, x64 `LEA` / ARM64 `MADD`/`MSUB`/`CBZ`/shifted-ALU peepholes, `rel8` short branches, Wasm structured loop recovery, and **lazy** `BatchSimd`.
-- **When to use**: Default `TargetOptimization` for tiered compilation, long-lived compiled rules/scripts/regexes, and `JitBackendKind.Interpreter` hosts (`netstandard2.0`) that want faster interpreted execution via IR optimization.
+- **What runs**: Full target-independent `IrOptimizer` pipeline (non-recursive `CallLocal` inlining up to 25 ops + single-caller helpers, local-to-SSA promotion and store-to-load forwarding, constant folding and strict IEEE-754 algebraic identities, diamond-branch → `Select` if-conversion, dominator-tree GVN and safe load CSE including redundant `CheckNotNull` elimination and exact-type proof folding, loop-invariant code motion, Tier-1 PGO inline-cache arm hoisting when tiered, CFG jump threading, DCE, and compaction) followed by hybrid `O(N log N)` **global linear-scan register allocation (LSRA)** across basic blocks and loops, x64 `RBP` frame-pointer omission, x64 `LEA` / ARM64 `MADD`/`MSUB`/`CBZ`/shifted-ALU peepholes, `rel8` short branches, Wasm structured loop recovery, and **lazy** `BatchSimd`.
+- **When to use**: Default `TargetOptimization` for tiered compilation, long-lived compiled rules/scripts/regexes, polymorphic GDV/IC workloads, and `JitBackendKind.Interpreter` hosts (`netstandard2.0`) that want faster interpreted execution via IR optimization.
 
 ### `O3` — Peak Steady-State Throughput
 - **Goal**: Maximum execution throughput when compile time and code size are secondary.
@@ -114,9 +115,8 @@ MicroJit is an embeddable sub-millisecond JIT backend, not an ahead-of-time C++ 
 | **Full equality-saturation e-graphs** | Exponential rewrite blowup and high GC pressure. | Single-pass dominator-tree GVN + algebraic peepholes + LICM. |
 | **Machine instruction scheduling** | `O(N²)` latency/pressure modeling yields ~0–2% on modern wide OoO x64/ARM64 cores while increasing spills. | Hardware OoO execution + clean LSRA register assignment. |
 | **General polyhedral / SLP loop auto-vectorization** | High complexity, slow compile times, and runtime pointer-alias versioning. | `O(N)` domain-specific SIMD (`X64ScanStubs` AVX2/SSE2 + `BatchSimdCompiler` AVX2/SSE2/NEON). |
-| **Points-to / escape / SROA analysis** | MicroJit IR has no heap objects, raw pointers, or aggregates. | Per-block buffer write-barrier tracking + immutable `DataLoad*` CSE. |
-| **On-Stack Replacement (OSR)** | Live frame state deoptimization/reconstruction adds large runtime complexity. | Loop-aware initial tiering (`LoopInitialTier = ExecutionTier.O1`) eliminates the single-call Tier-0 loop cliff. |
-| **Speculative type guards & deopt** | MicroJit IR is already statically, strongly typed and verified before codegen. | None needed. |
+| **Interprocedural heap points-to / escape analysis** | Whole-program alias analysis adds large compile-time overhead for a sub-millisecond JIT. | Local `StructVariable<T>` physical promotion (scalar replacement during expression lowering), per-block store CSE invalidation, and immutable `DataLoad*` CSE. |
+| **On-Stack Replacement (OSR) & live-frame deopt** | Reconstructing live native stack frames mid-loop adds large runtime complexity. | Loop-aware initial tiering (`LoopInitialTier = ExecutionTier.O1`) plus bounded function-entry inline-cache re-specialization (`DeoptMissThreshold`: Mono → Bi → Mega, capped at 2 re-specializations) without mid-frame OSR. |
 
 ---
 
@@ -317,10 +317,12 @@ var multiTier = TieringOptions.Default with
     MaxConcurrentCompilations = 2,
 };
 
-// 3. Deterministic synchronous tiering (for benchmarks & unit tests)
+// 3. Deterministic synchronous tiering with PGO inline caches (for benchmarks & tests)
 var syncTiering = TieringOptions.Default with
 {
     HotThreshold = 32,
+    EnableInlineCacheSpecialization = true, // Default: true (Tier-0 -> Tier-1 Mono/Bi IC)
+    DeoptMissThreshold = 16,                // Default: 16 (bounded Mono -> Bi -> Mega re-specialization)
     BackgroundCompilation = false,
 };
 ```
@@ -335,15 +337,16 @@ using var compiled = expr.Compile(new JitCompileOptions
 await compiled.WaitForPendingTierUpsAsync();
 ```
 
-### How Live Tier Promotion Works Safely
+### How Live Tier Promotion & Inline Caches Work Safely
 
 1. **Zero-callback `[SuppressGCTransition]`-safe counters**: Non-final native tiers (`O0`/`O1`) decrement an unmanaged 64-bit counter in the function prologue (`sub qword [rax], 1` on x64) — no locks, no branches, no managed callbacks inside `[SuppressGCTransition]`. Once a function reaches its final `TargetOptimization`, the recompiled machine code removes the counter entirely for **zero steady-state overhead**.
-2. **W^X-safe atomic hot-swapping**: MicroJit never patches live executable pages in place (keeping full compatibility with Linux/macOS W^X and Apple Silicon `MAP_JIT`). Each function publishes an immutable `FunctionDispatchSlot` via `Volatile.Write` and updates the module's unmanaged `_nativeFuncPointers` table atomically. Cross-function `CallLocal`/`TailCallLocal` calls in tiered modules route through `_nativeFuncPointers`, while self-recursion keeps direct PC-relative jumps.
-3. **Live `ExecutionSession` & `ExecutionHandle` observation**: Existing open `ExecutionSession` and `ExecutionHandle` instances automatically observe mid-flight promotions (including `O0` Standard-ABI → `O2` Direct-ABI upgrades) without re-creating the session or handle.
-4. **Mutual recursion & callee hotness**: When starting in `ExecutionTier.Interpreter`, promoting a function atomically compiles its transitive `CallLocal`/`TailCallLocal` closure (including mutually recursive cycles) before publishing any native slot. Hot callees invoked inside a cold caller's loop also promote automatically via reachable-callee polling.
-5. **Batch SIMD awareness**: `InvokeBatch` with `count >= 16` weights tier hotness by batch length so large columnar calls promote rapidly and unlock lazy `BatchSimd` kernels.
-6. **Safe disposal & automatic IR reclamation**: Background compilations acquire a module execution lease, respect `MaxConcurrentCompilations` (default `2`), and abort cleanly if the `CompiledModule` or scoped `CodeArena` is disposed mid-compile. When `RetainIr = false`, MicroJit retains the internal IR only until every function reaches its final tier, then automatically releases it for GC.
-7. **Browser WebAssembly (`browser-wasm`)**: Single-threaded browser hosts automatically run tier promotions synchronously (`BackgroundCompilation = false`).
+2. **Tier-0 → Tier-1 inline-cache specialization & bounded deopt**: When `EnableInlineCacheSpecialization = true` (default) and a function contains polymorphic `TypeDispatch` / `ProfileTypeToken` sites, Tier 0 records observed concrete `MethodTable*` tokens into fixed-size 48-byte unmanaged `NativeTypeProfileSlot` counters (0 B managed allocation). On Tier-1 promotion, `IrOptimizer.RunTypeProfileSpecialization` hoists the hottest monomorphic or bimorphic arm(s) to the front of the native `GuardTypeToken` chain and strips profiling from the hot path. If traffic later shifts, cold-path misses decrement a per-function deopt counter (`DeoptMissThreshold`, default `16`; `0` disables deopt) and trigger bounded re-specialization (**Monomorphic → Bimorphic → Megamorphic**, capped at 2 re-specializations per function) before finalizing.
+3. **W^X-safe atomic hot-swapping**: MicroJit never patches live executable pages in place (keeping full compatibility with Linux/macOS W^X and Apple Silicon `MAP_JIT`). Each function publishes an immutable `FunctionDispatchSlot` via `Volatile.Write` and updates the module's unmanaged `_nativeFuncPointers` table atomically. Cross-function `CallLocal`/`TailCallLocal` calls in tiered modules route through `_nativeFuncPointers`, while self-recursion keeps direct PC-relative jumps.
+4. **Live `ExecutionSession` & `ExecutionHandle` observation**: Existing open `ExecutionSession` and `ExecutionHandle` instances automatically observe mid-flight promotions (including `O0` Standard-ABI → `O2` Direct-ABI upgrades and inline-cache re-specializations) without re-creating the session or handle.
+5. **Mutual recursion & callee hotness**: When starting in `ExecutionTier.Interpreter`, promoting a function atomically compiles its transitive `CallLocal`/`TailCallLocal` closure (including mutually recursive cycles) before publishing any native slot. Hot callees invoked inside a cold caller's loop also promote automatically via reachable-callee polling.
+6. **Batch SIMD awareness**: `InvokeBatch` with `count >= 16` weights tier hotness by batch length so large columnar calls promote rapidly and unlock lazy `BatchSimd` kernels.
+7. **Safe disposal & automatic IR reclamation**: Background compilations acquire a module execution lease, respect `MaxConcurrentCompilations` (default `2`), and abort cleanly if the `CompiledModule` or scoped `CodeArena` is disposed mid-compile. When `RetainIr = false`, MicroJit retains the internal IR only until every function reaches its final tier (and exhausts or disables IC deopt), then automatically releases it for GC.
+8. **Browser WebAssembly (`browser-wasm`)**: Single-threaded browser hosts automatically run tier promotions synchronously (`BackgroundCompilation = false`).
 
 ---
 
@@ -353,4 +356,5 @@ await compiled.WaitForPendingTierUpsAsync();
   - `microjit.compile.duration` (`Histogram<double>`) is tagged with both `microjit.backend` and `microjit.opt_level` (`"o0"`, `"o1"`, `"o2"`, `"o3"`, `"os"`, `"oz"`).
   - `microjit.tiering.promotions` (`Counter<long>`) records every per-function tier promotion tagged with `microjit.from_level` and `microjit.to_level` (including `"interpreter"` when promoting from `ExecutionTier.Interpreter`).
   - `JitMetrics.GetMemoryStats()` and `CompiledModule.MachineCodeBytes` dynamically update across tier-ups and lazy `BatchSimd` compilations.
+- **Inline-cache telemetry**: Inspect live polymorphic site state (`Unobserved`, `Monomorphic`, `Bimorphic`, `Megamorphic`), observed CLR types, and re-specialization counts via `module.GetTypeProfile(siteId)`, `module.GetTypeProfiles()`, `fn.DeoptCount` (and the matching properties/methods on `CompiledExpression`).
 - **Linux `perf` symbols (`EmitPerfMap = true`)**: Promoted functions emit distinct tier-tagged entries (`microjit::{name}$tier_O2`, `microjit::{name}$tier_O2$direct`, `microjit::{name}$batch_simd`) to `/tmp/perf-<pid>.map`.

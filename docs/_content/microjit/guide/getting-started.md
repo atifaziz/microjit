@@ -21,7 +21,7 @@ Or install the latest preview build from Feedz.io:
 dotnet add package MicroJit --prerelease --source https://f.feedz.io/sebastienros/microjit/nuget/index.json
 ```
 
-MicroJit targets `net10.0` and `net11.0`, has **zero external dependencies**, and exposes a 100% memory-safe public API (`AllowUnsafeBlocks=false` in consumer code).
+MicroJit targets `netstandard2.0`, `net10.0`, and `net11.0`, has **zero external dependencies** on .NET 10+, and exposes a 100% memory-safe public API (`AllowUnsafeBlocks=false` in consumer code).
 
 ## Your First Dynamic Function
 
@@ -57,7 +57,7 @@ double total = discountFn.InvokeF64(25.0, 5.0); // 106.25
 
 ## Reuse `ExecutionSession` for Hot Loops
 
-For repeated calls, create a stack-only `ref struct ExecutionSession`. It acquires a single reference-count lease on the compiled module and automatically uses the `[SuppressGCTransition]` fast-path (~14 ns/call) for statically verified pure acyclic leaf functions:
+For repeated calls, create a stack-only `ref struct ExecutionSession`. It acquires a single reference-count lease on the compiled module and automatically uses the `[SuppressGCTransition]` Direct-ABI fast-path (~3 ns/call on trap-free scalar leaves) with zero managed allocations:
 
 ```csharp
 using var session = module.CreateSession("discount");
@@ -99,7 +99,7 @@ MicroJit is built from the ground up as a NativeAOT-ready library:
 </PropertyGroup>
 ```
 
-See `samples/MicroJit.NativeAotSmoke` in the repository for a full `PublishAot=true` standalone binary that dynamically compiles formulas, AVX2 + `BufWindow` regexes, `.NET` object & delegate interop, host callbacks, and trap handling while `RuntimeFeature.IsDynamicCodeCompiled == false`.
+See `samples/MicroJit.NativeAotSmoke` in the repository for a full `PublishAot=true` standalone binary verifying all 16 end-to-end checks while `RuntimeFeature.IsDynamicCodeCompiled == false` — including dynamic formulas, AVX2 + `BufWindow` regexes, zero-reflection unmanaged struct accessors & physical promotion, cooperative `ObjPtr` class/string/array access, `MethodTable*` guarded devirtualization & Tier-1 inline caches, GC write-barrier reference stores & array covariance, embedded struct-in-class access, host callbacks, and trap handling.
 
 ## Next Steps
 

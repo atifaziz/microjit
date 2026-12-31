@@ -45,9 +45,9 @@ What happens if Thread A is executing native JIT code inside a `CompiledModule` 
 
 Use-after-free of JIT'd code is structurally impossible.
 
-## 3. Scoped `Span<T>` Lifetimes (C# Ref-Safety)
+## 3. Scoped `Span<T>` & Unmanaged Struct Lifetimes (C# Ref-Safety)
 
-`ExecutionSession` is a stack-only `ref struct` whose buffer-passing methods take `scoped ReadOnlySpan<T>` and `scoped Span<T>`.
+`ExecutionSession` is a stack-only `ref struct` whose buffer-passing methods take `scoped ReadOnlySpan<T>`, `scoped Span<T>`, `in T`, and `ref T` (including `InvokeWithReadOnlySpan<T>`, `InvokeWithSpan<T>`, `InvokeWithReadOnlyStruct<T>`, `InvokeWithStruct<T>`, and `InvokeWithReadAndWriteSpans<TRead, TWrite>` for any `where T : unmanaged`):
 
 ```csharp
 Span<char> scratch = stackalloc char[256];
@@ -59,9 +59,23 @@ int written = (int)session.InvokeWithCharsReadAndWrite(inputText, scratch);
 
 Because `scoped` prevents the span from escaping into fields, lambdas, or heap objects, and `ExecutionSession` pins the span inside a `fixed` block only for the duration of the native call, JIT'd code can safely read/write stack-allocated or pooled spans with zero heap allocations.
 
-## 4. Generational GC-Safe `HandleTable`
+## 4. GC-Safe Managed Object Models (`IrType.ObjPtr` & `HandleTable`)
 
-JIT'd code never holds raw managed object pointers (which the GC could move or collect). When compiled code needs to pass managed objects to host helpers, `HandleTable` issues 32-bit generational `ObjectHandle` tokens (**20-bit slot index + 12-bit generation counter**):
+MicroJit provides **two strictly separated, GC-sound models** for working with managed .NET objects (`class`, `string`, `T[]`, delegates):
+
+### 4a. Cooperative No-GC `IrType.ObjPtr`, GC Write Barriers & Array Covariance
+
+When a function uses direct class, `string`, `T[]`, or guarded-devirtualization accessors (`JitField.Class`, `JitField.ClassStruct`, `ForEachArray`, `TypeDispatch`, or `IrType.ObjPtr` in IR), MicroJit compiles it into **cooperative no-GC mode**:
+
+- **Zero relocation risk**: Calls enter native code under `[SuppressGCTransition]` with root managed arguments pinned for the call duration and any returned object stored through a stack-rooted `ReturnObjectSlot` — so the GC cannot compact or relocate heap objects mid-call.
+- **Strict static invariants (`IrVerifier`)**: `IrType.ObjPtr` cannot be forged from integers, cannot be used in arithmetic, must be dominated by `CheckNotNull` before any dereference, and **cannot be combined with arbitrary managed `CallHelper` callbacks** (enforced transitively across the call graph) so no GC safepoint can occur inside the cooperative region.
+- **Anti-forgery entry validation**: Functions taking or returning `IrType.ObjPtr` reject raw integer `Invoke*` entry points and require object-aware `Invoke*WithObject` / `Invoke*WithObjects` / `InvokeWithCharsAndObject` or typed `Func<...>` / `Action<...>` delegates.
+- **Native GC write barriers**: Non-null writes to managed reference fields (`ObjStoreObj`) and reference-array elements (`WindowStoreObj`) execute the runtime's native checked card-table write barrier (`JIT_CheckedWriteBarrier` on CoreCLR, `RhpCheckedAssignRef` on NativeAOT), keeping Gen 2 → Gen 0 remembered sets intact across compacting GCs; compile-time `null` stores take a zero-barrier fast path.
+- **Runtime CLR array covariance**: Reference-array writes (`WindowStoreObj` / `JitExpression.ArraySet<T>`) validate assignability against the live array element `MethodTable*` in pure native code (exact match, superclass walk, CoreCLR/NativeAOT interface maps, and recursive jagged arrays) before writing, trapping cleanly with `TrapKind.TypeMismatch` on incompatible stores instead of corrupting the heap.
+
+### 4b. Generational GC-Safe `HandleTable` (Managed Host Callbacks)
+
+When compiled code calls arbitrary managed C# host helpers (`HostHelperRegistry` / `JitExpression.Invoke`), GC may run and compact the heap during the callback. In this preemptive mode, JIT'd code never holds raw managed pointers — `HandleTable` issues 32-bit generational `ObjectHandle` tokens (**20-bit slot index + 12-bit generation counter**):
 
 ```csharp
 var handles = new HandleTable();
@@ -81,7 +95,7 @@ All dynamic safety checks unwind cleanly back to managed C# as `JitTrapException
 
 | `TrapKind` | Trigger |
 |---|---|
-| `BufferOutOfBounds` | Negative offset, `offset + width > ByteLength`, or 32-bit overflow |
+| `BufferOutOfBounds` | Negative offset, `offset + width > ByteLength`, 32-bit stride overflow, or out-of-range `string` / `T[]` index |
 | `InvalidBufferId` | Accessing a `BufferId` not supplied by the caller |
 | `ReadOnlyBuffer` | Writing (or requesting a writable `BufWindow`) on a read-only buffer |
 | `DataOutOfBounds` | Out-of-range read from module `ConstData` |
@@ -89,6 +103,8 @@ All dynamic safety checks unwind cleanly back to managed C# as `JitTrapException
 | `IntegerOverflow` | Signed `int.MinValue / -1` or `long.MinValue / -1` (which would otherwise `SIGFPE` on x86-64!) |
 | `FuelExhausted` | `CheckFuel` counter reached zero (prevents infinite loops / ReDoS) |
 | `StackOverflow` | Local call depth exceeded `ExecutionOptions.MaxRecursionDepth` |
+| `NullReference` | `CheckNotNull` encountered a `null` managed object (`IrType.ObjPtr`) before dereferencing a class field, `string`, `T[]`, or type header |
+| `TypeMismatch` | `CheckExactType` failed on an unexpected concrete `MethodTable*`, or a covariant reference-array store (`WindowStoreObj` / `ArraySet`) attempted to store an incompatible object |
 | `HostException` | Managed exception thrown by a host helper (re-thrown with original stack trace via `ExceptionDispatchInfo`) |
 | `ExplicitTrap` | Explicit `fn.Trap(...)` emitted by the frontend |
 

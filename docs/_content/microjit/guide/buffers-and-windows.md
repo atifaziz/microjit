@@ -7,7 +7,7 @@ MicroJit separates memory into two safe, bounds-checked spaces: **caller-supplie
 
 ## Scoped Runtime Buffers (`BufferId`)
 
-Callers supply read-only or writable spans per invocation (`InvokeWithReadOnlyChars`, `InvokeWithReadOnlyBytes`, `InvokeWithBytes`, `InvokeWithDoubles`, `InvokeWithCharsReadAndWrite`). Inside IR, each buffer is identified by a zero-based `BufferId`:
+Callers supply read-only or writable spans per invocation (`InvokeWithReadOnlyChars`, `InvokeWithReadOnlyBytes`, `InvokeWithBytes`, `InvokeWithDoubles`, `InvokeWithCharsReadAndWrite`, plus generic unmanaged struct/span overloads `InvokeWithReadOnlySpan<T>`, `InvokeWithSpan<T>`, `InvokeWithReadOnlyStruct<T>`, `InvokeWithStruct<T>`, and `InvokeWithReadAndWriteSpans<TRead, TWrite>`). Inside IR, each buffer is identified by a zero-based `BufferId`:
 
 ```csharp
 var buf = new BufferId(0);
@@ -45,14 +45,21 @@ fn.WindowStoreI64(outWin, 0, fn.ConstI64(packedFirst4Chars));
 fn.WindowStoreI64(outWin, 8, fn.ConstI64(packedNext4Chars));
 ```
 
+### Managed String & Array Slice Windows (`ObjSliceWindow`)
+
+Inside cooperative no-GC `IrType.ObjPtr` functions, `ObjSliceWindow` applies the exact same hoisted-window model directly to managed `string` and `T[]` heap objects — validating the element range once against the live `string`/`T[]` length (trapping `TrapKind.BufferOutOfBounds` on invalid indices) and returning a standard `ValWindow` for zero-check `WindowLoad*`, `WindowStore*`, `WindowLoadObj`, and `WindowStoreObj` accesses:
+
+- **Zero-copy `string` slices**: `JitExpression.UsingStringSlice(str, start, count, win => ...)` emits a read-only `ObjSliceWindow`, enabling 4-char `WindowLoadInt64` bulk UTF-16 copies straight into a writable output `Span<char>`.
+- **Unmanaged struct arrays & reference arrays**: `UsingArraySlice<T>`, `UsingArrayElement<TStruct>`, and `ForEachArray<T>` lower to `ObjSliceWindow` slices; reference-array writes use `WindowStoreObj` to enforce full runtime CLR array covariance (`TrapKind.TypeMismatch`) and invoke the native GC card-table write barrier.
+
 ### How `IrVerifier` Guarantees Window Safety Statically
 
 `ValWindow` is **100% memory-safe** — you can never forge, mutate, leak, or over-index a window:
 
 - **No escaping**: `IrType.Ptr` is rejected in `IrFunctionSignature` parameters, return types, locals, and arithmetic instructions.
-- **Static offset bounds**: Every `WindowLoad*` / `WindowStore*` uses a compile-time constant byte offset. `IrVerifier` checks `constByteOffset >= 0 && constByteOffset + width <= win.ByteLength` before codegen.
+- **Static offset bounds**: Every `WindowLoad*` / `WindowStore*` uses a compile-time constant byte offset. `IrVerifier` checks `constByteOffset >= 0 && constByteOffset + width <= win.ByteLength` before codegen (plus reference-size alignment and covariance/write-barrier rules for `WindowLoadObj` / `WindowStoreObj`).
 - **Static writability**: `WindowStore*` on a read-only `ValWindow` fails verification immediately with `IrVerificationException`.
-- **Exact CFG dominance**: `IrVerifier` verifies that `CheckBufWindow` strictly dominates every use of the resulting `ValWindow`. Defining a window inside a conditional branch and using it after the merge label is statically rejected:
+- **Exact CFG dominance**: `IrVerifier` verifies that `CheckBufWindow` (or `ObjSliceWindow`, itself dominated by `CheckNotNull`) strictly dominates every use of the resulting `ValWindow`. Defining a window inside a conditional branch and using it after the merge label is statically rejected:
 
 ```csharp
 // REJECTED by IrVerifier with IrVerificationException:

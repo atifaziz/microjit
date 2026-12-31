@@ -68,12 +68,39 @@ Span<char> output = stackalloc char[4096];
 int charsWritten = compiled.RenderToSpan(output, intArgs: [17]);
 ```
 
-## Results
+## Results (Scalar + Helper Callback Compiler)
 
 | Template | Output Chars | Fluid Render | MicroJit (`Span<char>`) | Speedup |
 |---|---:|---:|---:|---:|
 | `OrderCard` | 89 | 12.87 µs | **0.54 µs** | **23.8×** |
 | `HtmlTable50` | 1,651 | 46.29 µs | **4.95 µs** | **9.3×** |
 | `StatusBanner` | 36 | 1.77 µs | **0.62 µs** | **2.8×** |
+
+## Direct .NET Class, String, Array & Polymorphic GDV Rendering (`FluidDirectObjectCompiler`)
+
+`samples/MicroJit.Sample.Fluid` also includes **`FluidDirectObjectCompiler`** — a 100% safe-C# (`AllowUnsafeBlocks=false`), NativeAOT-compatible compiler that renders templates directly against live .NET domain models (`OrderCardModel`, `InvoiceModel`, and polymorphic `ICatalogLine[]` collections) with **zero host-helper callbacks** and **zero allocations**:
+
+1. **Zero-reflection model schemas (`JitField.Class` + `[UnsafeAccessor]`)**: Model properties (including C# auto-property backing fields) are bound once to `JitField` descriptors and traversed directly via cooperative `IrType.ObjPtr` loads (`ObjLoad*`, `ObjLoadObj`) with dominator GVN collapsing repeated `CheckNotNull` checks.
+2. **Zero-copy string & array slices (`ObjSliceWindow`)**: String properties copy 4 UTF-16 chars at a time straight from the managed `string` object into the caller's output `Span<char>` (`WindowLoadI64` → `WindowStoreI64`) with inline ASCII `upcase`/`downcase` filters, while `{% for item in lines %}` lowers directly over `T[]` via `ObjSliceWindow`.
+3. **Polymorphic interface dispatch with Tier-1 inline caches (`GuardTypeToken` + `ProfileTypeToken`)**: For heterogeneous `ICatalogLine[]` arrays containing 4 concrete classes with different layouts, `FluidDirectObjectCompiler` emits a `MethodTable*` guard chain with Tier-0 profiling. After `HotThreshold` calls, `TieringController` promotes to `O2` and hoists the dominant concrete variant first (`Monomorphic` IC) — or keeps a compact 4-way guard chain (`Megamorphic`) — without managed interface dispatch.
+
+```csharp
+using var mj = FluidDirectObjectCompiler.Compile<CatalogReportModel>(
+    fluidTemplate, catalogSchema, JitBackendKind.NativeJit, tieringOptions);
+
+Span<char> output = stackalloc char[4096];
+using var session = mj.CreateSession();
+int charsWritten = (int)session.InvokeWithCharsAndObject(output, catalogModel);
+```
+
+### Direct Object & Polymorphic GDV Results (exact char-for-char parity vs. Fluid 3.0.1)
+
+| Template | Model / Dispatch | Out Chars | Fluid 3.0.1 | MicroJit Direct `ObjPtr` / GDV | Speedup |
+|---|---|---:|---:|---:|---:|
+| `OrderCard(Obj)` | Class + `string` (`upcase`) | 89 | 4.22 µs | **0.08 µs** | **55.2×** |
+| `StatusBanner(Obj)` | Class + `string` (`downcase`) | 36 | 3.44 µs | **0.13 µs** | **25.6×** |
+| `Invoice12(Obj[])` | Nested class + `InvoiceLineItem[12]` | 471 | 23.72 µs | **1.01 µs** | **23.4×** |
+| `Catalog12(MonoIC)` | Polymorphic `ICatalogLine[12]` (Tier-1 `O2 Monomorphic` IC) | 456 | 15.38 µs | **1.08 µs** | **14.2×** |
+| `Catalog12(Poly4)` | Polymorphic `ICatalogLine[12]` (Tier-1 `O2 Megamorphic` 4-way) | 450 | 28.45 µs | **0.95 µs** | **30.0×** |
 
 See the complete source in [`samples/MicroJit.Sample.Fluid`](https://github.com/sebastienros/microjit/tree/main/samples/MicroJit.Sample.Fluid).

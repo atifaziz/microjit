@@ -71,7 +71,7 @@ When reusing an `ExecutionSession` across calls with different per-request state
 
 ## Passing Managed Objects via `HandleTable`
 
-For helpers that operate on managed objects (strings, JS objects, template models), allocate a generational `ObjectHandle` on a `HandleTable` and pass `handle.Raw` as an `I32`:
+For helpers that operate on managed objects (strings, JS objects, template models) and may trigger GC allocations or managed callbacks, allocate a generational `ObjectHandle` on a `HandleTable` and pass `handle.Raw` as an `I32`:
 
 ```csharp
 var handles = new HandleTable();
@@ -84,6 +84,9 @@ helpers.RegisterWithHost(new IrFunctionSignature(IrType.I32, IrType.I32), (host,
     return text.Length;
 });
 ```
+
+> [!TIP]
+> If your compiled function only reads/mutates .NET class fields, `string` characters, `T[]` elements, embedded structs, or polymorphic concrete types without calling arbitrary managed C# helpers, use direct cooperative **`IrType.ObjPtr`** accessors (`JitField.Class`, `ForEachArray`, `TypeDispatch` — see [Expression Trees API](expressions.md) and [Memory Safety & Lifetimes](memory-safety.md)) to avoid `HandleTable` and callback transition overhead completely.
 
 ## Sandboxing with `ExecutionOptions`
 

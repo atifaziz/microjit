@@ -1,6 +1,6 @@
 ---
 title: MicroJit
-description: A pure C#, memory-safe embeddable compiler backend for .NET and NativeAOT. Compiles a verified, target-independent IR into sandboxed x64 and ARM64 machine code at runtime.
+description: A pure C#, memory-safe embeddable compiler backend for .NET, NativeAOT, and WebAssembly. Compiles a verified, target-independent IR into sandboxed x64, ARM64, and WebAssembly 2.0 code at runtime.
 layout: base.html
 body_class: home
 liquid: true
@@ -10,7 +10,7 @@ liquid: true
     <div class="hero__copy">
       <p class="eyebrow"><span class="eyebrow__dot"></span>Pure C# · Zero dependencies · MIT licensed</p>
       <h1 class="hero__title">MicroJit. <em>Embeddable compiler backend</em> <em>for .NET &amp; NativeAOT.</em></h1>
-      <p class="hero__lede">A pure C#, memory-safe embeddable compiler backend that compiles a verified, target-independent IR into sandboxed <strong>x86-64</strong> (AVX2/SSE2, SysV &amp; Win64) and <strong>ARM64</strong> (AAPCS64) machine code at runtime — with a bit-identical IR interpreter fallback, even when <code>RuntimeFeature.IsDynamicCodeCompiled == false</code>.</p>
+      <p class="hero__lede">A pure C#, memory-safe embeddable compiler backend that compiles a verified, target-independent IR into sandboxed <strong>x86-64</strong> (AVX2/SSE2, SysV &amp; Win64), <strong>ARM64</strong> (AAPCS64), and <strong>WebAssembly 2.0</strong> code at runtime — with zero-reflection .NET struct/class/array interop, guarded devirtualization, adaptive tiering, and a bit-identical IR interpreter fallback, even when <code>RuntimeFeature.IsDynamicCodeCompiled == false</code>.</p>
       <div class="hero__actions">
         <a class="button button--primary" href="{{ meta.base }}guide/getting-started/">Get started</a>
         <a class="button button--ghost" href="{{ meta.base }}guide/expressions/">Expression Trees API</a>
@@ -35,7 +35,7 @@ liquid: true
 <span class="t-accent">using var</span> compiled = expr.Compile();
 Console.WriteLine(compiled.Delegate(3.0, 4.0));</code></pre>
         <div class="terminal__bar terminal__bar--split"><p>Output (NativeAOT linux-x64, IsDynamicCodeCompiled=False)</p></div>
-<pre class="terminal__body"><code><span class="t-cyan">5</span>  <span class="t-dim">// 14 ns/call · SuppressGCTransition · 0 B allocated</span></code></pre>
+<pre class="terminal__body"><code><span class="t-cyan">5</span>  <span class="t-dim">// ~3 ns/call · Direct-F64 ABI · SuppressGCTransition · 0 B allocated</span></code></pre>
       </div>
       <img class="hero__mark" src="{{ meta.base }}assets/logo.svg" alt="" width="260" height="260">
     </div>
@@ -47,14 +47,14 @@ Console.WriteLine(compiled.Delegate(3.0, 4.0));</code></pre>
       <h2 id="features-title">Built for safe, fast runtime code generation in .NET</h2>
     </header>
     <ol class="twelve__grid">
-      <li><span class="n">01</span><h3>Expression Trees API</h3><p>High-level <code>MicroJit.Expressions</code> AST inspired by <code>System.Linq.Expressions</code> — operators, blocks, loops, <code>Switch</code>, and zero-reflection <code>CompileDelegate()</code>.</p><a href="{{ meta.base }}guide/expressions/">Expression Trees API</a></li>
+      <li><span class="n">01</span><h3>Expression Trees &amp; .NET Interop</h3><p>High-level <code>MicroJit.Expressions</code> AST with zero-reflection struct, class, <code>string</code>, <code>T[]</code>, and embedded-struct accessors, physical promotion, and <code>TypeDispatch</code> GDV.</p><a href="{{ meta.base }}guide/expressions/">Expression Trees API</a></li>
       <li><span class="n">02</span><h3>NativeAOT-first</h3><p>Zero <code>Reflection.Emit</code>, zero <code>DynamicMethod</code>, zero trim/AOT warnings. Runs identically in NativeAOT and CoreCLR.</p><a href="{{ meta.base }}guide/getting-started/">Getting started</a></li>
-      <li><span class="n">03</span><h3>100% Safe Public API</h3><p>Consumers compile with <code>AllowUnsafeBlocks=false</code>. <code>ref struct ExecutionSession</code> ties spans to call lifetimes at compile time.</p><a href="{{ meta.base }}guide/memory-safety/">Memory safety</a></li>
-      <li><span class="n">04</span><h3>Hoisted BufWindows</h3><p><code>CheckBufWindow</code> / <code>UsingWindow</code> validates a slice once; <code>IrVerifier</code> proves constant offsets, writability, and exact CFG dominance statically.</p><a href="{{ meta.base }}guide/buffers-and-windows/">Buffers &amp; windows</a></li>
-      <li><span class="n">05</span><h3>AVX2 VPSHUFB SIMD</h3><p>Slab-resident 256-bit AVX2 nibble-LUT bitmap and char/range scanners (16 UTF-16 chars/iter) with 4-char scalar peel and SSE2 fallback.</p><a href="{{ meta.base }}guide/simd-scanning/">SIMD scanning</a></li>
-      <li><span class="n">06</span><h3>x64 &amp; ARM64 Codegen</h3><p>Single-pass retargetable code generators for SysV x64, Windows x64, and AAPCS64 ARM64, plus a bit-identical IR interpreter.</p><a href="{{ meta.base }}guide/architecture/">Architecture</a></li>
-      <li><span class="n">07</span><h3>W^X &amp; Sandboxing</h3><p>64 KB ref-counted W^X arenas, fuel-budget checks, recursion ceilings, inline traps, and generational <code>HandleTable</code> handles.</p><a href="{{ meta.base }}guide/host-helpers-and-sandboxing/">Sandboxing</a></li>
-      <li><span class="n">08</span><h3>Proven Across 4 Engines</h3><p>Runnable NuGet samples for <strong>NCalc</strong> (170×), <strong>Regine</strong> (5.6× vs AOT Tier-0), <strong>Fluid</strong> (23.8×), and <strong>Jint</strong> (32.3×).</p><a href="{{ meta.base }}benchmarks/">Benchmarks</a></li>
+      <li><span class="n">03</span><h3>100% Safe Public API</h3><p>Consumers compile with <code>AllowUnsafeBlocks=false</code>. <code>ref struct ExecutionSession</code> ties spans and unmanaged structs to call lifetimes at compile time.</p><a href="{{ meta.base }}guide/memory-safety/">Memory safety</a></li>
+      <li><span class="n">04</span><h3>Hoisted Buf &amp; Obj Windows</h3><p><code>CheckBufWindow</code> / <code>ObjSliceWindow</code> validates a buffer, <code>string</code>, or <code>T[]</code> slice once; <code>IrVerifier</code> proves offsets, writability, and dominance statically.</p><a href="{{ meta.base }}guide/buffers-and-windows/">Buffers &amp; windows</a></li>
+      <li><span class="n">05</span><h3>AVX2 VPSHUFB &amp; Batch SIMD</h3><p>Slab-resident 256-bit AVX2 nibble-LUT bitmap/char scanners and auto-vectorized AVX2/SSE2/NEON columnar <code>InvokeBatch</code> kernels.</p><a href="{{ meta.base }}guide/simd-scanning/">SIMD scanning</a></li>
+      <li><span class="n">06</span><h3>x64, ARM64 &amp; Wasm 2.0</h3><p>Six optimization presets (<code>O0</code>–<code>Oz</code>), global LSRA, adaptive tiering with PGO inline caches, WebAssembly 2.0, and an exact IR interpreter.</p><a href="{{ meta.base }}guide/optimization-levels/">Optimization &amp; tiering</a></li>
+      <li><span class="n">07</span><h3>W^X, GC Barriers &amp; Sandboxing</h3><p>64 KB ref-counted W^X arenas, fuel/recursion guards, cooperative <code>ObjPtr</code> with native GC write barriers &amp; array covariance, and generational <code>HandleTable</code>.</p><a href="{{ meta.base }}guide/memory-safety/">Memory safety</a></li>
+      <li><span class="n">08</span><h3>Proven Across 4 Engines</h3><p>Runnable NuGet samples for <strong>NCalc</strong> (170×), <strong>Regine</strong> (5.6× vs AOT Tier-0), <strong>Fluid</strong> (up to 55× with <code>ObjPtr</code> &amp; GDV), and <strong>Jint</strong> (32.3×).</p><a href="{{ meta.base }}benchmarks/">Benchmarks</a></li>
     </ol>
   </section>
 
