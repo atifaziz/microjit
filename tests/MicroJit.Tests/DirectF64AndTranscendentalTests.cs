@@ -363,6 +363,90 @@ public sealed class DirectF64AndTranscendentalTests
         }
     }
 
+    // =========================================================================
+    // Large Direct-ABI Stack Frames: Every Page Must Be Probed In Order
+    // =========================================================================
+
+    private const int LargeFrameChainLength = 12000;
+
+    // Keeps 8 integer temporaries live across a long chain, exceeding every direct-ABI GPR cache,
+    // so each intermediate value gets its own stack slot (~96 KB frame).
+    private static void DefineLargeFrameScalarFunction(IrModuleBuilder mb)
+    {
+        var fn = mb.DefineFunction("large_frame_scalar", IrType.I32, IrType.I32);
+        var x = fn.ArgI32(0);
+        var temps = new ValI32[8];
+        for (int k = 0; k < temps.Length; k++)
+            temps[k] = fn.Add(x, fn.ConstI32(k + 1));
+        var one = fn.ConstI32(1);
+        var acc = temps[0];
+        for (int i = 0; i < LargeFrameChainLength; i++)
+            acc = fn.Add(acc, one);
+        for (int k = 1; k < temps.Length; k++)
+            acc = fn.Add(acc, temps[k]);
+        fn.Return(acc);
+    }
+
+    // A libm call disables frame elision, so the long chain homes every value on the stack (~96 KB frame).
+    private static void DefineLargeFrameLibmFunction(IrModuleBuilder mb)
+    {
+        var fn = mb.DefineFunction("large_frame_libm", IrType.F64, IrType.F64);
+        var half = fn.ConstF64(0.5);
+        var acc = fn.Sin(fn.ArgF64(0));
+        for (int i = 0; i < LargeFrameChainLength; i++)
+            acc = fn.Add(acc, half);
+        fn.Return(acc);
+    }
+
+    [Theory]
+    [MemberData(nameof(BackendTestData.AllBackends), MemberType = typeof(BackendTestData))]
+    public void DirectAbi_LargeStackFrames_ExecuteWithoutSkippingStackGuardPages(JitBackendKind backend)
+    {
+        var mb = new IrModuleBuilder();
+        DefineLargeFrameScalarFunction(mb);
+        DefineLargeFrameLibmFunction(mb);
+
+        using var mod = JitCompiler.Compile(mb.Build(), null, backend);
+        var fScalar = mod.GetFunction("large_frame_scalar");
+        var fLibm = mod.GetFunction("large_frame_libm");
+        if (backend == JitBackendKind.NativeJit)
+        {
+            Assert.True(fScalar.UsesDirectAbi);
+            Assert.True(fLibm.UsesDirectAbi);
+        }
+
+        // temps[0] = x + 1 incremented N times, plus temps[1..7] = (x + 2) .. (x + 8)
+        const int x = 1;
+        int expectedScalar = x + 1 + LargeFrameChainLength;
+        for (int k = 2; k <= 8; k++)
+            expectedScalar += x + k;
+        Assert.Equal(expectedScalar, fScalar.InvokeI32(x));
+
+        double expectedLibm = Math.Sin(0.25);
+        for (int i = 0; i < LargeFrameChainLength; i++)
+            expectedLibm += 0.5;
+        AssertCloseOrBitEqual(expectedLibm, fLibm.InvokeF64(0.25));
+    }
+
+    [Fact]
+    public void DirectAbi_LargeStackFrames_EmitPageByPageProbeOnAllTargets()
+    {
+        var mb = new IrModuleBuilder();
+        DefineLargeFrameScalarFunction(mb);
+        DefineLargeFrameLibmFunction(mb);
+        var ir = mb.Build();
+
+        // Win64: sub rsp, 0x1000 ; test byte ptr [rsp], 0
+        byte[] x64PageProbe = [0x48, 0x81, 0xEC, 0x00, 0x10, 0x00, 0x00, 0xF6, 0x04, 0x24, 0x00];
+        // ARM64: sub sp, sp, #1, lsl #12 ; str xzr, [sp]
+        byte[] arm64PageProbe = [0xFF, 0x07, 0x40, 0xD1, 0xFF, 0x03, 0x00, 0xF9];
+
+        Assert.True(JitCompiler.EmitX64MachineCode(ir, windowsAbi: true).AsSpan().IndexOf(x64PageProbe) >= 0,
+            "Win64 direct-ABI prologue must probe each page of a large frame.");
+        Assert.True(JitCompiler.EmitArm64MachineCode(ir).AsSpan().IndexOf(arm64PageProbe) >= 0,
+            "ARM64 direct-ABI prologue must probe each page of a large frame.");
+    }
+
     [Theory]
     [MemberData(nameof(BackendTestData.AllBackends), MemberType = typeof(BackendTestData))]
     public void FusedEqNeF64Branches_And_DirectF64ArgReuseAndDiamonds_PreserveNaNAndParameterParity(JitBackendKind backend)
