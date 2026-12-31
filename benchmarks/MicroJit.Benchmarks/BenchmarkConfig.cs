@@ -31,7 +31,7 @@ internal static class BenchmarkPresets
     /// </summary>
     public static void WarmupTier1(Action action, int callsPerWave = 40, int waves = 3)
     {
-        if (IsSmokeMode)
+        if (IsSmokeMode || string.Equals(Environment.GetEnvironmentVariable("DOTNET_TieredCompilation"), "0", StringComparison.Ordinal))
             return;
 
         // CoreCLR Dynamic PGO promotes in ~100ms call-counting waves (threshold = 30 calls):
@@ -52,6 +52,8 @@ internal static class BenchmarkPresets
 #if MICROJIT_LEGACY_BASE
     public static IEnumerable<OptimizationLevel> AllLevels => [OptimizationLevel.O1];
     public static IEnumerable<OptimizationLevel> SpeedLevels => [OptimizationLevel.O1];
+    public static IEnumerable<OptimizationLevel> Arm64CodegenLevels => [OptimizationLevel.O1];
+    public static IEnumerable<OptimizationLevel> IrOptLevels => [OptimizationLevel.O1];
     public static IEnumerable<OptimizationLevel> WasmLevels => [OptimizationLevel.O1];
     public static IEnumerable<OptimizationLevel> InterpLevels => [OptimizationLevel.O1];
 #else
@@ -68,6 +70,20 @@ internal static class BenchmarkPresets
             : IsPrMode
                 ? [OptimizationLevel.O0, OptimizationLevel.O1, OptimizationLevel.O2, OptimizationLevel.O3]
                 : [OptimizationLevel.O0, OptimizationLevel.O1, OptimizationLevel.O2, OptimizationLevel.O3, OptimizationLevel.Os, OptimizationLevel.Oz];
+
+    public static IEnumerable<OptimizationLevel> Arm64CodegenLevels =>
+        IsSmokeMode
+            ? [OptimizationLevel.O1, OptimizationLevel.O2]
+            : IsPrMode
+                ? [OptimizationLevel.O0, OptimizationLevel.O1, OptimizationLevel.O2]
+                : [OptimizationLevel.O0, OptimizationLevel.O1, OptimizationLevel.O2, OptimizationLevel.O3, OptimizationLevel.Os, OptimizationLevel.Oz];
+
+    public static IEnumerable<OptimizationLevel> IrOptLevels =>
+        IsSmokeMode
+            ? [OptimizationLevel.O2]
+            : IsPrMode
+                ? [OptimizationLevel.O2, OptimizationLevel.O3, OptimizationLevel.Oz]
+                : [OptimizationLevel.O2, OptimizationLevel.O3, OptimizationLevel.Os, OptimizationLevel.Oz];
 
     public static IEnumerable<OptimizationLevel> WasmLevels =>
         IsSmokeMode
@@ -108,18 +124,20 @@ internal static class MicroJitBenchmarkConfig
         if (string.Equals(mode, "pr", StringComparison.OrdinalIgnoreCase))
         {
             // Tuned out-of-process job for PR regression checks:
-            // fresh process isolation per benchmark, adaptive warmup (4..12) so RyuJIT Dynamic PGO converges
-            // on compile benchmarks while steady runtime kernels finish in 4 warmups, and 8 measured iterations
-            // (~100ms each) for Mann-Whitney U power.
+            // 2 independent process launches × 4 measured iterations = 8 samples (~100ms each) for Mann-Whitney U
+            // power while preventing single-launch ASLR/BTB alignment flukes from producing false p=0.0009 alarms.
+            // Disable RyuJIT TieredCompilation/Dynamic PGO in PR mode so large compiler methods (X64BaselineCompiler,
+            // IrOptimizer, Arm64BaselineCompiler) compile deterministically at Tier-1 during WorkloadJitting instead
+            // of racing background Tier-0->Tier-1 recompilation or PGO bimodality across warmup/actual iterations.
             var prJob = Job.Default
                 .WithId("PR")
-                .WithLaunchCount(1)
-                .WithMinWarmupCount(4)
-                .WithMaxWarmupCount(12)
-                .WithIterationCount(8)
+                .WithLaunchCount(2)
+                .WithWarmupCount(2)
+                .WithIterationCount(4)
                 .WithMinIterationTime(TimeInterval.FromMilliseconds(100))
                 .WithArguments(buildArgs)
-                .WithEnvironmentVariable(BenchmarkPresets.ModeEnvVar, "pr");
+                .WithEnvironmentVariable(BenchmarkPresets.ModeEnvVar, "pr")
+                .WithEnvironmentVariable("DOTNET_TieredCompilation", "0");
             config = config.AddJob(prJob);
         }
         else if (string.Equals(mode, "smoke", StringComparison.OrdinalIgnoreCase))
@@ -180,6 +198,7 @@ internal sealed class CodeBytesColumn : IColumn
         string method = benchmarkCase.Descriptor.WorkloadMethod.Name;
 
         if (method.Contains("OptimizeIr", StringComparison.OrdinalIgnoreCase)
+            || method.Contains("LowerExpr", StringComparison.OrdinalIgnoreCase)
             || method.Contains("Interpreter_", StringComparison.OrdinalIgnoreCase))
         {
             return false;
@@ -256,6 +275,18 @@ internal sealed class CodeBytesColumn : IColumn
             return true;
         }
 
+        if (method.Contains("EmitX64", StringComparison.OrdinalIgnoreCase))
+        {
+            bytes = BenchmarkCompat.EmitX64(ir, level).Length;
+            return true;
+        }
+
+        if (method.Contains("EmitArm64", StringComparison.OrdinalIgnoreCase))
+        {
+            bytes = BenchmarkCompat.EmitArm64(ir, level).Length;
+            return true;
+        }
+
         if (!JitCompiler.IsNativeJitSupported)
             return false;
 
@@ -301,6 +332,8 @@ internal sealed class CodeBytesColumn : IColumn
             return BenchmarkWorkloads.TemplateRender;
         if (method.Contains("TwentyFunc", StringComparison.OrdinalIgnoreCase))
             return BenchmarkWorkloads.TwentyFunctions;
+        if (method.Contains("LargeCfg", StringComparison.OrdinalIgnoreCase))
+            return BenchmarkWorkloads.LargeCfg;
         if (method.Contains("ForEachArray", StringComparison.OrdinalIgnoreCase) && method.Contains("ArrayScan", StringComparison.OrdinalIgnoreCase))
             return BenchmarkWorkloads.ClassOrderScan;
         if (method.Contains("PolymorphicOrderScan", StringComparison.OrdinalIgnoreCase)

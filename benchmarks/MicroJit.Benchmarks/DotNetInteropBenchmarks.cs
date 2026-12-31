@@ -1297,6 +1297,11 @@ public class DotNetInteropBenchmarks
 
         double expectedBatchLast = PromotedVec2Batch_4096_CSharp_Direct();
         BenchmarkWorkloads.VerifyParityF64Close("PromotedVec2Batch_InvokeBatch", PromotedVec2Batch_4096_MicroJit_InvokeBatch(), expectedBatchLast, 1e-9);
+
+        // Promote setup-allocated arrays and objects deterministically to Gen2 so write-barrier
+        // benchmarks (RefFieldMutate, RefArraySwap, Covariant*) observe identical GC generation
+        // state across process launches instead of depending on incidental setup GC triggers.
+        GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
     }
 
     [GlobalCleanup]
@@ -1370,7 +1375,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark(OperationsPerInvoke = SingleOps)]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public double SingleStruct_MicroJit_UsingStruct()
     {
         using var session = _singleStructCompiled.CreateSession();
@@ -1383,7 +1388,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark(OperationsPerInvoke = SingleOps)]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public double SingleStruct_MicroJit_DelegateCallback()
     {
         var fn = _singleClassCallbackCompiled.Delegate;
@@ -1412,7 +1417,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark(OperationsPerInvoke = SingleOps)]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public double SingleClass_MicroJit_ClassFields()
     {
         using var session = _singleClassDirectCompiled.CreateSession();
@@ -1425,7 +1430,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark(OperationsPerInvoke = SingleOps)]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public double SingleClass_MicroJit_ClassFields_Delegate()
     {
         var fn = _singleClassDirectCompiled.Delegate;
@@ -1460,7 +1465,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark(OperationsPerInvoke = SingleOps)]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public double IndexedStruct_MicroJit_UsingStructElement()
     {
         using var session = _indexedStructCompiled.CreateSession();
@@ -1495,12 +1500,12 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public double StructSpanScan_1024_MicroJit_ForEachStruct()
         => _spanScanHandle.InvokeF64WithReadOnlySpan<BenchOrderLine>(_lines, BitConverter.DoubleToInt64Bits(TaxRate));
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public double StructSpanScan_1024_MicroJit_DelegateCallbacks()
         => _spanCallbackCompiled.Delegate(_classLines, TaxRate);
 
@@ -1522,7 +1527,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public double ClassArrayScan_1024_MicroJit_ForEachArray()
         => _classArrayScanHandle.InvokeF64WithObject(_classLines, BitConverter.DoubleToInt64Bits(TaxRate));
 
@@ -1545,7 +1550,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public int StructSpanMutate_1024_MicroJit_ForEachStruct()
         => (int)_spanMutateHandle.InvokeWithSpan<BenchOrderLine>(_mutateWork);
 
@@ -1564,7 +1569,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public int ClassArrayMutate_1024_MicroJit_ForEachArray()
         => _classArrayMutateHandle.InvokeI32WithObject(_classMutateWork);
 
@@ -1595,7 +1600,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public int StructSpanTransform_1024_MicroJit_StoreStruct()
         => (int)_spanTransformHandle.InvokeWithReadAndWriteSpans<BenchOrderLine, BenchOrderSummary>(
             _lines, _transformOut, BitConverter.DoubleToInt64Bits(TaxRate));
@@ -1623,7 +1628,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public double NestedClassAndStringScan_1024_MicroJit_ObjPtr()
         => _nestedClassStringScanHandle.InvokeF64WithObject(_envelopes);
 
@@ -1650,7 +1655,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark(OperationsPerInvoke = SingleOps)]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public double PromotedVec2_MicroJit_StructVariable()
     {
         using var session = _promotedVec2Compiled.CreateSession();
@@ -1681,7 +1686,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public double PromotedVec2Batch_4096_MicroJit_InvokeBatch()
     {
         _promotedVec2Handle.InvokeBatch(_batchX, _batchY, _batchOut);
@@ -1708,7 +1713,7 @@ public class DotNetInteropBenchmarks
         => _polyDelegateCompiled.Delegate(_polyMonoLines, TaxRate);
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public double PolymorphicScan_1024_MicroJit_GdvMonoIc()
         => _polyMonoGdvHandle.InvokeF64WithObject(_polyMonoLines, BitConverter.DoubleToInt64Bits(TaxRate));
 
@@ -1723,7 +1728,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public double PolymorphicScan_1024_MicroJit_GdvBimorphicIc()
         => _polyBimorphicGdvHandle.InvokeF64WithObject(_polyBimorphicLines, BitConverter.DoubleToInt64Bits(TaxRate));
 
@@ -1738,7 +1743,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public double PolymorphicScan_1024_MicroJit_GdvPolyMix()
         => _polyMixGdvHandle.InvokeF64WithObject(_polyMixLines, BitConverter.DoubleToInt64Bits(TaxRate));
 
@@ -1762,7 +1767,7 @@ public class DotNetInteropBenchmarks
         => _refFieldMutateDelegateCompiled.Delegate(_refFieldWork, _replacementCustomer);
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public int RefFieldMutate_1024_MicroJit_ObjStoreObj()
         => _refFieldMutateHandle.InvokeI32WithObjects(_refFieldWork, _replacementCustomer);
 
@@ -1776,7 +1781,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public int RefFieldClearNull_1024_MicroJit_ObjStoreNull()
         => _refFieldClearNullHandle.InvokeI32WithObject(_refFieldClearWork);
 
@@ -1802,7 +1807,7 @@ public class DotNetInteropBenchmarks
         => _refArraySwapDelegateCompiled.Delegate(_refArraySwapWork);
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public int RefArraySwap_1024_MicroJit_WindowStoreObj()
         => _refArraySwapHandle.InvokeI32WithObject(_refArraySwapWork);
 
@@ -1824,7 +1829,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public int CovariantInterfaceArraySwap_1024_MicroJit_WindowStoreObj()
         => _covIfaceSwapHandle.InvokeI32WithObject(_covIfaceSwapWork);
 
@@ -1839,7 +1844,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public int CovariantObjectArrayStore_1024_MicroJit_WindowStoreObj()
         => _covObjStoreHandle.InvokeI32WithObjects(_covObjArrayWork, _replacementCustomer);
 
@@ -1862,7 +1867,7 @@ public class DotNetInteropBenchmarks
         => _embeddedStructDelegateCompiled.Delegate(_widgets);
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public double EmbeddedStructInClass_1024_MicroJit_ClassStruct()
         => _embeddedStructHandle.InvokeF64WithObject(_widgets);
 
@@ -1884,7 +1889,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public double EmbeddedStructTransform_1024_MicroJit_StoreStruct()
         => _embeddedStructTransformHandle.InvokeF64WithObject(_canvasNodes);
 
@@ -1913,7 +1918,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-codegen", "compile", "codegen")]
     public int Compile_StructOrderScan_O2()
     {
         using var compiled = s_spanScanLambda.Compile(_o2CompileOptions);
@@ -1921,7 +1926,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-codegen", "compile", "codegen")]
     public int Compile_PolymorphicOrderScan_O2()
     {
         using var compiled = s_polyScanLambda.Compile(_o2CompileOptions);
@@ -1929,7 +1934,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-codegen", "compile", "codegen")]
     public int Compile_RefFieldMutate_O2()
     {
         using var compiled = s_refFieldMutateLambda.Compile(_o2CompileOptions);
@@ -1937,7 +1942,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-codegen", "compile", "codegen")]
     public int Compile_RefArraySwap_O2()
     {
         using var compiled = s_refArraySwapLambda.Compile(_o2CompileOptions);
@@ -1945,7 +1950,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-codegen", "compile", "codegen")]
     public int Compile_EmbeddedStructInClass_O2()
     {
         using var compiled = s_embeddedStructInClassLambda.Compile(_o2CompileOptions);
